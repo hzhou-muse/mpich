@@ -545,20 +545,49 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
                                                   MPIR_Win * win, MPIDI_av_entry_t * av,
                                                   MPIDI_winattr_t winattr, MPIR_Request ** request)
 {
-    if (!MPIDI_OFI_ENABLE_RMA || !(winattr & MPIDI_WINATTR_NM_REACHABLE) ||
-        !MPIDI_OFI_gpu_rma_enabled(origin_addr)) {
-        MPIDI_OFI_register_am_bufs();
-        if (request) {
-            return MPIDIG_mpi_rget(origin_addr, origin_count, origin_datatype, target_rank,
-                                   target_disp, target_count, target_datatype, win, request);
-        } else {
-            return MPIDIG_mpi_get(origin_addr, origin_count, origin_datatype, target_rank,
-                                  target_disp, target_count, target_datatype, win);
+    int mpi_errno = MPI_SUCCESS;
+
+    if (MPIDI_OFI_ENABLE_RMA && (winattr & MPIDI_WINATTR_NM_REACHABLE) &&
+        MPIDI_OFI_gpu_rma_enabled(origin_addr)) {
+        mpi_errno = MPIDI_OFI_do_get(origin_addr, origin_count, origin_datatype, target_rank,
+                                     target_disp, target_count, target_datatype, win, av,
+                                     winattr, request);
+        goto fn_exit;
+    }
+
+    if (!request && MPIDI_OFI_WIN(win).mirrors && MPIDI_OFI_WIN(win).mirrors[target_rank].base &&
+        target_rank != win->comm_ptr->rank) {
+        /* large contig gets to a target with a host mirror: RDMA read from the mirror instead
+         * of a per-op registered pack buffer, see MPIDI_OFI_mirror_get */
+        int origin_contig, target_contig;
+        MPI_Aint origin_sz, target_sz, origin_lb, target_lb;
+        MPIDI_Datatype_check_contig_size_lb(origin_datatype, origin_count, origin_contig,
+                                            origin_sz, origin_lb);
+        MPIDI_Datatype_check_contig_size_lb(target_datatype, target_count, target_contig,
+                                            target_sz, target_lb);
+        if (origin_contig && target_contig && origin_sz == target_sz &&
+            target_sz >= MPIDI_NM_am_eager_limit()) {
+            MPIDIG_RMA_OP_CHECK_SYNC(target_rank, win);
+            mpi_errno = MPIDI_OFI_mirror_get(origin_addr, origin_count, origin_datatype,
+                                             target_rank, target_disp, target_count,
+                                             target_datatype, win);
+            goto fn_exit;
         }
     }
 
-    return MPIDI_OFI_do_get(origin_addr, origin_count, origin_datatype, target_rank,
-                            target_disp, target_count, target_datatype, win, av, winattr, request);
+    MPIDI_OFI_register_am_bufs();
+    if (request) {
+        mpi_errno = MPIDIG_mpi_rget(origin_addr, origin_count, origin_datatype, target_rank,
+                                    target_disp, target_count, target_datatype, win, request);
+    } else {
+        mpi_errno = MPIDIG_mpi_get(origin_addr, origin_count, origin_datatype, target_rank,
+                                   target_disp, target_count, target_datatype, win);
+    }
+
+  fn_exit:
+    return mpi_errno;
+  fn_fail:
+    goto fn_exit;
 }
 
 MPL_STATIC_INLINE_PREFIX int MPIDI_NM_mpi_get(void *origin_addr,
@@ -571,7 +600,6 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_NM_mpi_get(void *origin_addr,
                                               MPIDI_winattr_t winattr)
 {
     int mpi_errno = MPI_SUCCESS;
-
     MPIR_FUNC_ENTER;
 
     if (MPIR_CVAR_CH4_RMA_TC || MPIR_CVAR_CH4_RMA_TC_OBSERVE) {
