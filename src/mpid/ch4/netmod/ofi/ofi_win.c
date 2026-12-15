@@ -25,6 +25,19 @@ cvars:
         operation. Each process decides locally; targets without a mirror use the default
         active message path.
 
+    - name        : MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY
+      category    : CH4_OFI
+      type        : int
+      default     : 64
+      class       : none
+      verbosity   : MPI_T_VERBOSITY_USER_BASIC
+      scope       : MPI_T_SCOPE_LOCAL
+      description : >-
+        Maximum number of mirror gets (see MPIR_CVAR_OFI_ENABLE_WIN_MIRROR) an origin keeps in
+        flight per window. Further gets wait in a queue and are sent as earlier ones complete.
+        Each one in flight holds a bounce buffer and progress work, so an unbounded number makes
+        progress slow down with the number outstanding.
+
 === END_MPI_T_CVAR_INFO_BLOCK ===
 */
 

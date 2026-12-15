@@ -561,13 +561,14 @@ void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
 
 #define MST_MAX(a, b) do { if ((b) > (a)) (a) = (b); } while (0)
 
-struct get_context {
+struct MPIDI_OFI_mirror_get {
     MPIR_Win *win;
     int target_rank;
     MPI_Aint data_sz;
     void *origin_addr;
     MPI_Aint target_offset;
     MPIR_Request *req;
+    struct MPIDI_OFI_mirror_get *next;  /* in MPIDI_OFI_WIN(win).mirror_pending */
     double t_send, t_ack;       /* TEST-ONLY */
 };
 
@@ -578,6 +579,29 @@ struct get_hdr {
     MPI_Aint target_offset;
     MPI_Aint data_sz;
 };
+
+/* origin side - send the GET_REQ of a mirror get. Called under the lock of the window's
+ * am_vci. */
+static int mirror_get_send(struct MPIDI_OFI_mirror_get *origin_context)
+{
+    MPIR_Win *win = origin_context->win;
+    int target_rank = origin_context->target_rank;
+
+    struct get_hdr am_hdr;
+    am_hdr.win_id = MPIDIG_WIN(win, win_id);
+    am_hdr.origin_rank = win->comm_ptr->rank;
+    am_hdr.origin_context = origin_context;
+    am_hdr.data_sz = origin_context->data_sz;
+    am_hdr.target_offset = origin_context->target_offset;
+
+    MPIDI_OFI_WIN(win).mirror_infly++;
+    if (mst_on) {
+        origin_context->t_send = mst_now();
+    }
+    return MPIDI_NM_am_send_hdr(target_rank, win->comm_ptr, MPIDI_OFI_GET_REQ,
+                                &am_hdr, sizeof(am_hdr), MPIDI_WIN(win, am_vci),
+                                MPIDI_WIN_TARGET_VCI(win, target_rank));
+}
 
 /* origin side - issue AM req */
 int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype origin_datatype,
@@ -600,11 +624,10 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
     MPIR_Datatype_get_true_lb(origin_datatype, &origin_true_lb);
 
     int vci = MPIDI_WIN(win, am_vci);
-    int vci_target = MPIDI_WIN_TARGET_VCI(win, target_rank);
 
     /* fill origin context */
-    struct get_context *origin_context;
-    origin_context = MPL_malloc(sizeof(struct get_context), MPL_MEM_OTHER);
+    struct MPIDI_OFI_mirror_get *origin_context;
+    origin_context = MPL_malloc(sizeof(struct MPIDI_OFI_mirror_get), MPL_MEM_OTHER);
     MPIR_ERR_CHKANDJUMP((origin_context == NULL), mpi_errno, MPI_ERR_OTHER, "**nomem");
 
     origin_context->win = win;
@@ -621,26 +644,30 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
     }
     origin_context->req = req;
 
-    /* fill am_hdr */
-    struct get_hdr am_hdr;
-    am_hdr.win_id = MPIDIG_WIN(win, win_id);
-    am_hdr.origin_rank = win->comm_ptr->rank;
-    am_hdr.origin_context = origin_context;
-    am_hdr.data_sz = origin_context->data_sz;
-    am_hdr.target_offset = origin_context->target_offset;
+    origin_context->next = NULL;
 
     MPIDIG_win_cmpl_cnts_incr(win, target_rank, NULL);
 
     mst_init();
     if (mst_on) {
-        origin_context->t_send = mst_now();
         mst.org_pending++;
         MST_MAX(mst.org_pending_max, mst.org_pending);
     }
 
+    /* keep at most MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY in flight; the rest wait in a FIFO
+     * and go out from rdmaread_completion */
     MPID_THREAD_CS_ENTER(VCI, MPIDI_VCI_LOCK(vci));
-    mpi_errno = MPIDI_NM_am_send_hdr(target_rank, win->comm_ptr, MPIDI_OFI_GET_REQ,
-                                     &am_hdr, sizeof(am_hdr), vci, vci_target);
+    if (MPIDI_OFI_WIN(win).mirror_infly < MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY ||
+        MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY <= 0) {
+        mpi_errno = mirror_get_send(origin_context);
+    } else {
+        if (MPIDI_OFI_WIN(win).mirror_pending_tail) {
+            MPIDI_OFI_WIN(win).mirror_pending_tail->next = origin_context;
+        } else {
+            MPIDI_OFI_WIN(win).mirror_pending_head = origin_context;
+        }
+        MPIDI_OFI_WIN(win).mirror_pending_tail = origin_context;
+    }
     MPID_THREAD_CS_EXIT(VCI, MPIDI_VCI_LOCK(vci));
     MPIR_ERR_CHECK(mpi_errno);
 
@@ -784,7 +811,7 @@ struct read_req {
     char pad[MPIDI_REQUEST_HDR_SIZE];
     struct fi_context context[MPIDI_OFI_CONTEXT_STRUCTS];
     int event_id;
-    struct get_context *origin_context;
+    struct MPIDI_OFI_mirror_get *origin_context;
 };
 
 static int rdmaread_completion(void *context);
@@ -796,7 +823,7 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     int mpi_errno = MPI_SUCCESS;
 
     struct getack_hdr *msg_hdr = am_hdr;
-    struct get_context *origin_context = msg_hdr->origin_context;
+    struct MPIDI_OFI_mirror_get *origin_context = msg_hdr->origin_context;
     MPIR_Win *win = origin_context->win;
     int target_rank = origin_context->target_rank;
     MPI_Aint target_offset = origin_context->target_offset;
@@ -843,12 +870,23 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
 
 static int rdmaread_completion(void *context)
 {
-    struct get_context *origin_context = context;
+    struct MPIDI_OFI_mirror_get *origin_context = context;
 
     MPIR_Win *win = origin_context->win;
     int target_rank = origin_context->target_rank;
 
     MPIDIG_win_cmpl_cnts_decr(win, target_rank);
+    /* runs in progress under the am_vci lock: free the slot, send the next waiting get */
+    MPIDI_OFI_WIN(win).mirror_infly--;
+    struct MPIDI_OFI_mirror_get *next = MPIDI_OFI_WIN(win).mirror_pending_head;
+    if (next) {
+        MPIDI_OFI_WIN(win).mirror_pending_head = next->next;
+        if (!next->next) {
+            MPIDI_OFI_WIN(win).mirror_pending_tail = NULL;
+        }
+        int mpi_errno = mirror_get_send(next);
+        MPIR_Assertp(mpi_errno == MPI_SUCCESS);
+    }
     if (mst_on) {
         double d = mst_now() - origin_context->t_ack;
         mst.n_get++;

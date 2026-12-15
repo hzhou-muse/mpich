@@ -420,6 +420,9 @@ typedef struct {
     MPL_pointer_attr_t base_attr;
     MPL_pointer_attr_t mirror_attr;
     MPIDI_OFI_win_mirrorinfo_t *mirrors;        /* per target, NULL if no process has a mirror */
+    int mirror_infly;           /* origin: mirror gets between GET_REQ and read completion */
+    struct MPIDI_OFI_mirror_get *mirror_pending_head;   /* origin: FIFO of mirror gets */
+    struct MPIDI_OFI_mirror_get *mirror_pending_tail;   /*   waiting for a slot */
 
     MPL_gavl_tree_t *dwin_target_mrs;   /* MR key and address pairs registered to remote processes.
                                          * One AVL tree per process. */
