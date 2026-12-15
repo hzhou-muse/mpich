@@ -510,6 +510,57 @@ int MPIDI_OFI_issue_deferred_rma(MPIR_Win * win)
  * 5. Origin complete
  */
 
+/* TEST-ONLY mirror stats and switches (env MPIR_MIRROR_STATS, MPIR_MIRROR_COPY=async|sync|none) */
+#include <time.h>
+static int mst_init_done, mst_on, mst_copy_mode;        /* 0 async, 1 sync, 2 none */
+struct mst {
+    long n_req, n_get;
+    double t_target_sum, t_target_max;  /* get req arrival -> ack sent */
+    double t_ack_sum, t_ack_max;        /* origin: req sent -> ack arrived */
+    double t_read_sum, t_read_max;      /* origin: ack arrived -> complete */
+    long tgt_pending, tgt_pending_max, org_pending, org_pending_max;
+};
+static struct mst mst;
+extern long MPIDI_OFI_async_q_len, MPIDI_OFI_async_q_max, MPIDI_OFI_async_polls;
+static double mst_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static void mst_init(void)
+{
+    if (mst_init_done)
+        return;
+    mst_init_done = 1;
+    mst_on = getenv("MPIR_MIRROR_STATS") != NULL;
+    const char *c = getenv("MPIR_MIRROR_COPY");
+    mst_copy_mode = !c ? 0 : !strcmp(c, "sync") ? 1 : !strcmp(c, "none") ? 2 : 0;
+}
+
+void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
+{
+    mst_init();
+    if (!mst_on)
+        return;
+    printf("MIRROR_STATS rank %d copy %d n_req %ld tgt_us_mean %.1f tgt_us_max %.1f "
+           "n_get %ld ack_us_mean %.1f ack_us_max %.1f read_us_mean %.1f read_us_max %.1f "
+           "tgt_pend_max %ld org_pend_max %ld asyncq_max %ld polls %ld\n",
+           win->comm_ptr->rank, mst_copy_mode, mst.n_req,
+           mst.n_req ? mst.t_target_sum / mst.n_req : 0, mst.t_target_max, mst.n_get,
+           mst.n_get ? mst.t_ack_sum / mst.n_get : 0, mst.t_ack_max,
+           mst.n_get ? mst.t_read_sum / mst.n_get : 0, mst.t_read_max,
+           mst.tgt_pending_max, mst.org_pending_max, MPIDI_OFI_async_q_max,
+           MPIDI_OFI_async_polls);
+    fflush(stdout);
+    memset(&mst, 0, sizeof(mst));
+    MPIDI_OFI_async_q_max = 0;
+    MPIDI_OFI_async_polls = 0;
+}
+
+#define MST_MAX(a, b) do { if ((b) > (a)) (a) = (b); } while (0)
+
 struct get_context {
     MPIR_Win *win;
     int target_rank;
@@ -517,6 +568,7 @@ struct get_context {
     void *origin_addr;
     MPI_Aint target_offset;
     MPIR_Request *req;
+    double t_send, t_ack;       /* TEST-ONLY */
 };
 
 struct get_hdr {
@@ -579,6 +631,13 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
 
     MPIDIG_win_cmpl_cnts_incr(win, target_rank, NULL);
 
+    mst_init();
+    if (mst_on) {
+        origin_context->t_send = mst_now();
+        mst.org_pending++;
+        MST_MAX(mst.org_pending_max, mst.org_pending);
+    }
+
     MPID_THREAD_CS_ENTER(VCI, MPIDI_VCI_LOCK(vci));
     mpi_errno = MPIDI_NM_am_send_hdr(target_rank, win->comm_ptr, MPIDI_OFI_GET_REQ,
                                      &am_hdr, sizeof(am_hdr), vci, vci_target);
@@ -599,6 +658,7 @@ struct target_mirror_copy {
     int vci_origin;
     int vci_target;
     MPIR_gpu_req async_req;
+    double t_arrive;            /* TEST-ONLY */
 };
 
 static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing);
@@ -621,6 +681,35 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     void *base_buf = win->base;
     void *base_attr = &(MPIDI_OFI_WIN(win).base_attr);
 
+    mst_init();
+    double t_arrive = mst_on ? mst_now() : 0;
+    if (mst_copy_mode != 0) {
+        /* TEST-ONLY: blocking copy (or none), ack right away */
+        if (mst_copy_mode == 1) {
+            mpi_errno = MPIR_Localcopy_gpu(base_buf, msg_hdr->data_sz, MPIR_BYTE_INTERNAL,
+                                           msg_hdr->target_offset, base_attr,
+                                           mirror_buf, msg_hdr->data_sz, MPIR_BYTE_INTERNAL,
+                                           msg_hdr->target_offset, mirror_attr,
+                                           MPL_GPU_ENGINE_TYPE_LAST, true);
+            MPIR_ERR_CHECK(mpi_errno);
+        }
+        struct getack_hdr0 {
+            void *origin_context;
+        } ack;
+        ack.origin_context = msg_hdr->origin_context;
+        mpi_errno = MPIDI_NM_am_send_hdr(msg_hdr->origin_rank, win->comm_ptr, MPIDI_OFI_GET_ACK,
+                                         &ack, sizeof(ack), MPIDIG_AM_ATTR_DST_VCI(attr),
+                                         MPIDIG_AM_ATTR_SRC_VCI(attr));
+        MPIR_ERR_CHECK(mpi_errno);
+        if (mst_on) {
+            double d = mst_now() - t_arrive;
+            mst.n_req++;
+            mst.t_target_sum += d;
+            MST_MAX(mst.t_target_max, d);
+        }
+        goto fn_exit;
+    }
+
     /* async localcopy */
     MPIR_gpu_req async_req;
     int engine_type = MPIDI_OFI_gpu_get_send_engine_type();
@@ -639,6 +728,11 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     p->vci_origin = MPIDIG_AM_ATTR_SRC_VCI(attr);
     p->vci_target = MPIDIG_AM_ATTR_DST_VCI(attr);
     p->async_req = async_req;
+    p->t_arrive = t_arrive;
+    if (mst_on) {
+        mst.tgt_pending++;
+        MST_MAX(mst.tgt_pending_max, mst.tgt_pending);
+    }
 
     /* AM handlers run under the lock of the target vci */
     mpi_errno = MPIDI_OFI_async_add(p->vci_target, target_mirror_copy_poll, p);
@@ -671,6 +765,13 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
                                       &am_hdr, sizeof(am_hdr), p->vci_target, p->vci_origin);
         MPIR_Assertp(rc == MPI_SUCCESS);
 
+        if (mst_on) {
+            double d = mst_now() - p->t_arrive;
+            mst.n_req++;
+            mst.tgt_pending--;
+            mst.t_target_sum += d;
+            MST_MAX(mst.t_target_max, d);
+        }
         MPL_free(p);
 
         return MPIX_ASYNC_DONE;
@@ -699,6 +800,13 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     MPIR_Win *win = origin_context->win;
     int target_rank = origin_context->target_rank;
     MPI_Aint target_offset = origin_context->target_offset;
+
+    if (mst_on) {
+        origin_context->t_ack = mst_now();
+        double d = origin_context->t_ack - origin_context->t_send;
+        mst.t_ack_sum += d;
+        MST_MAX(mst.t_ack_max, d);
+    }
 
     MPIDI_OFI_rndvread_t *p = &MPIDI_OFI_AMREQ_READ(origin_context->req);
     p->buf = origin_context->origin_addr;
@@ -741,6 +849,13 @@ static int rdmaread_completion(void *context)
     int target_rank = origin_context->target_rank;
 
     MPIDIG_win_cmpl_cnts_decr(win, target_rank);
+    if (mst_on) {
+        double d = mst_now() - origin_context->t_ack;
+        mst.n_get++;
+        mst.org_pending--;
+        mst.t_read_sum += d;
+        MST_MAX(mst.t_read_max, d);
+    }
 
     MPIDI_Request_complete_fast(origin_context->req);
     MPL_free(origin_context);

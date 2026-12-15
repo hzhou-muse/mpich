@@ -1208,6 +1208,10 @@ int MPIDI_OFI_mpi_win_free_hook(MPIR_Win * win)
         MPL_free(MPIDI_OFI_WIN(win).acc_hint);
         MPIDI_OFI_WIN(win).acc_hint = NULL;
 
+        if (MPIDI_OFI_WIN(win).mirrors) {
+            void MPIDI_OFI_mirror_stats_print(MPIR_Win * win);
+            MPIDI_OFI_mirror_stats_print(win);
+        }
         if (MPIDI_OFI_WIN(win).mirror_buf) {
             MPL_gpu_free_host(MPIDI_OFI_WIN(win).mirror_buf);
         }
