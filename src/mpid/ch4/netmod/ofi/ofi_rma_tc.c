@@ -1522,7 +1522,7 @@ void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot)
          * for the current N / R */
         double r = tc->mir_win_done / tc->mir_busy;
         tc->mir_tsamp[tc->mir_nsamp++ % TC_MIR_NWIN] = (tc->mir_nint / tc->mir_busy) / r;
-        est_rate(&tc->mir_rate, r);
+        tc->mir_rate = r;
         tc->mir_busy = tc->mir_nint = 0;
         tc->mir_win_done = 0;
     }
@@ -1697,8 +1697,8 @@ static bool sync_pending(MPIDI_OFI_tc_t * tc, int target)
 }
 
 /* Synchronization: release all queued gets to target (all targets if < 0), still paced by the
- * budget, before the caller's completion wait. Called with the window's vci lock held. If the
- * queue does not drain within 100 ms (no estimate progress), the rest goes out at once. */
+ * budget, before the caller's completion wait. Called with the window's vci lock held. If no
+ * get is released and no mirror get completes for 100 ms, the rest goes out at once. */
 int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
 {
     int mpi_errno = MPI_SUCCESS;
@@ -1741,7 +1741,13 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
     }
     if (sync_pending(tc, target))
         tc->st.sync_waits++;
+    uint64_t prog_mark = tc->st.mir_done + tc->st.singles + tc->st.batches_am;
     while (sync_pending(tc, target)) {
+        uint64_t mark = tc->st.mir_done + tc->st.singles + tc->st.batches_am;
+        if (mark != prog_mark) {
+            prog_mark = mark;
+            t0 = tc_now_us();
+        }
         if (tc_now_us() - t0 > 1e5) {
             tc->st.sync_bursts++;
             mpi_errno = dispatch(tc, target < 0 ? -2 : target);
