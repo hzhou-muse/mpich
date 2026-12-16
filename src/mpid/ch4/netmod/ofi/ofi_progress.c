@@ -20,9 +20,10 @@ cvars:
       scope       : MPI_T_SCOPE_LOCAL
       description : >-
         Maximum number of entries of the OFI netmod async queue (pipeline, rendezvous and
-        mirror get operations in progress) polled per progress call. The next call continues
-        where this one stopped. 0 (default) polls every entry each time, which costs time in
-        proportion to the queue length on every progress call.
+        mirror get operations in progress) polled per progress call, from the head of the
+        queue (the oldest). Later entries wait until earlier ones complete. 0 (default) polls
+        every entry each time, which costs time in proportion to the queue length on every
+        progress call.
 
 === END_MPI_T_CVAR_INFO_BLOCK ===
 */
@@ -53,9 +54,8 @@ int MPIDI_OFI_async_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), voi
     goto fn_exit;
 }
 
-/* Poll entries once each, at most MPIR_CVAR_CH4_OFI_ASYNC_POLL_MAX of them (0: all). When the
- * pass stops early, the queue is rotated so that the next pass starts with the first entry not
- * polled. An entry added during the pass, e.g. by a poll_fn, may wait for the next pass. A
+/* Poll entries once each from the head of the queue, at most MPIR_CVAR_CH4_OFI_ASYNC_POLL_MAX of
+ * them (0: all). An entry added during the pass, e.g. by a poll_fn, may wait for the next pass. A
  * poll_fn that ends up in progress on the same vci skips the queue instead of re-entering it. */
 int MPIDI_OFI_async_progress(int vci, int *made_progress)
 {
@@ -79,14 +79,6 @@ int MPIDI_OFI_async_progress(int vci, int *made_progress)
             *made_progress = 1;
         }
         entry = next;
-    }
-    if (entry && entry != *q) {
-        /* stopped early: rotate so that the next pass starts at entry (utlist DL: head->prev is
-         * the tail, the tail's next is NULL) */
-        MPIDI_OFI_async_t *head = *q, *tail = head->prev, *newtail = entry->prev;
-        tail->next = head;
-        newtail->next = NULL;
-        *q = entry;
     }
 
     MPIDI_OFI_global.per_vci[vci].async_polling = false;
