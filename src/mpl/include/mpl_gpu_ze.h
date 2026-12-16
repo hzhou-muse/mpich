@@ -45,11 +45,13 @@ typedef struct MPL_cmdlist_pool {
 
 typedef struct MPL_ze_event {
     ze_event_handle_t event;
+    int refcnt;                 /* the copy that signals it, plus each request holding it */
     struct MPL_ze_event *next, *prev;
 } MPL_gpu_event;
 
 typedef struct {
     MPL_gpu_event *gpu_event;
+    MPL_gpu_event *dep_event;   /* the event this copy waits on, held until the copy completes */
     MPL_cmdlist_pool_t *cmdList;
 } MPL_gpu_request;
 

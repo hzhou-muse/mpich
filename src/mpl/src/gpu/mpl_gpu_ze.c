@@ -1359,6 +1359,7 @@ static inline int MPL_event_pool_get_event(MPL_gpu_event ** event)
     e = ze_events;
     DL_DELETE(ze_events, e);
     zeEventHostReset(e->event);
+    e->refcnt = 1;
     *event = e;
 
   fn_exit:
@@ -1366,6 +1367,20 @@ static inline int MPL_event_pool_get_event(MPL_gpu_event ** event)
   fn_fail:
     mpl_err = MPL_ERR_GPU_INTERNAL;
     goto fn_exit;
+}
+
+static inline void MPL_event_pool_push_event(MPL_gpu_event * gpu_event);
+
+/* An event goes back to the pool, where it is reset for reuse, only when no request holds it.
+ * A copy appended with a wait on an event (the previous copy in its direction, possibly on
+ * another command list or queue) holds that event until the copy completes: resetting it
+ * earlier would leave the copy waiting on a later signal, which can deadlock. */
+static inline void MPL_event_pool_release_event(MPL_gpu_event * gpu_event)
+{
+    assert(gpu_event->refcnt > 0);
+    if (--gpu_event->refcnt == 0) {
+        MPL_event_pool_push_event(gpu_event);
+    }
 }
 
 static inline void MPL_event_pool_push_event(MPL_gpu_event * gpu_event)
@@ -1960,11 +1975,17 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
                                           nevent, pre_event ? &pre_event->event : NULL);
         ZE_ERR_CHECK(ret);
         req->gpu_event = mpl_event;
+        req->dep_event = pre_event;
+        if (pre_event) {
+            pre_event->refcnt++;
+        }
     } else {
         /* unlikely */
         device_state = device_states + dev;
         assert(device_state->prev_event[dir]);
         req->gpu_event = device_state->prev_event[dir];
+        req->gpu_event->refcnt++;       /* shared with the request of that copy */
+        req->dep_event = NULL;
         assert(dir < MPL_GPU_COPY_DIRECTION_TYPES);
         cmdList_entry = device_states[orig_dev].last_cmdList_entry[dir];
         assert(cmdList_entry);
@@ -2052,10 +2073,7 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
     ZE_ERR_CHECK(ret);
     assert(cmdl);
     device_state = device_states + dev;
-    static int no_chain = -1;   /* TEST-ONLY: MPL_ZE_NO_CHAIN=1 drops the same-direction wait */
-    if (no_chain < 0)
-        no_chain = getenv("MPL_ZE_NO_CHAIN") != NULL;
-    if (dir != MPL_GPU_COPY_DIRECTION_NONE && !no_chain) {
+    if (dir != MPL_GPU_COPY_DIRECTION_NONE) {
         if (device_state->prev_event[dir]) {
             nevent = 1;
             pre_event = device_state->prev_event[dir];
@@ -2068,6 +2086,10 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
     ZE_ERR_CHECK(ret);
     req->cmdList = NULL;
     req->gpu_event = mpl_event;
+    req->dep_event = pre_event;
+    if (pre_event) {
+        pre_event->refcnt++;
+    }
 
   fn_exit:
     return mpl_err;
@@ -2089,7 +2111,11 @@ int MPL_gpu_test(MPL_gpu_request * req, int *completed)
             DL_APPEND(device_states[req->cmdList->dev].engines[req->cmdList->engine].cmdList_pool,
                       req->cmdList);
         }
-        MPL_event_pool_push_event(req->gpu_event);
+        MPL_event_pool_release_event(req->gpu_event);
+        if (req->dep_event) {
+            MPL_event_pool_release_event(req->dep_event);
+            req->dep_event = NULL;
+        }
     } else if (ret != ZE_RESULT_NOT_READY) {
         assert(0);
         goto fn_fail;
