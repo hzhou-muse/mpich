@@ -258,9 +258,14 @@ cvars:
  * target's host mirror) are a third kind. They are never batched; each holds a bounce buffer
  * and progress work at the origin and does an RDMA read at the target NIC. Their latency is
  * measured per op: MPIDI_OFI_tc_mirror_issue records the issue time in a ring slot that the
- * mirror context keeps, MPIDI_OFI_tc_mirror_done retires it. A mirror get waits while the
- * queueing delay, the window's mirror backlog (latest latency, or the age of the oldest mirror
- * get in flight if larger) minus the lowest latency seen, exceeds the budget: another large get goes out only when it will not just queue behind the others. Mirror
+ * mirror context keeps, MPIDI_OFI_tc_mirror_done retires it. Backlog (design principle 2):
+ * T_drain = N / R, with N the mirror gets in flight and R their completion rate, measured over
+ * busy windows of at least EST_WINDOW_NS. Each window also gives a sample of T_drain (average N
+ * over the window / R). A mirror get waits while T_drain > max(budget, TC_MIR_K * T_min), with
+ * T_min the lowest sample of the last TC_MIR_NWIN windows: the drain time when nothing queues in
+ * the current regime. Their latency is mostly the target's responsiveness (its AM handler runs
+ * only when it progresses), which more gets in flight do not worsen: while they raise R, T_drain
+ * stays flat and gets go out. When R stops rising, T_drain grows with N and gets wait. Mirror
  * reads count with native ones against TARGET_MAX, and mirror queues stay paced at sync (their
  * completions run in this vci's netmod progress). */
 
@@ -317,6 +322,13 @@ typedef struct MPIDI_OFI_tc {
      * order, [tail, head), with a done flag per slot (completions may come out of order) */
     int mir_inflight;
     double mir_lat, mir_lat_t, mir_base;
+    /* mirror completion rate (see the description at the top): current busy window, the latest
+     * rate (completions per us) and the T_drain samples of the last windows */
+    double mir_t_prev, mir_busy, mir_nint;
+    int mir_win_done;
+    double mir_rate;
+    double mir_tsamp[8];
+    int mir_nsamp;
     double *mir_ring_t;
     int *mir_ring_tgt;
     bool *mir_ring_done;
@@ -415,6 +427,9 @@ typedef struct MPIDI_OFI_tc {
 } MPIDI_OFI_tc_t;
 
 #define TC_MIR_RING 4096        /* mirror gets in flight per window at most (power of 2) */
+#define TC_MIR_NWIN 8           /* T_drain samples kept for T_min */
+#define TC_MIR_K 2.0            /* allowed T_drain over T_min */
+#define TC_MIR_COLD 8           /* mirror gets in flight before the first rate sample */
 
 static int tc_poll(MPIDI_OFI_async_t * entry);
 static int est_init(struct MPIDI_OFI_tc *tc);
@@ -1192,15 +1207,15 @@ static bool can_send_mir(MPIDI_OFI_tc_t * tc, int t, double now)
         return false;   /* hold here rather than in the mirror's own backstop queue */
     if (tc->mir_head - tc->mir_tail >= TC_MIR_RING)
         return false;   /* ring full (an old get still in flight) */
-    if (tc->mir_lat_t == 0) {
-        int c = MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET > 0 ? MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET : 1;
-        return tc->mir_inflight < c;
-    }
-    double b = tc->mir_lat;
-    double age = now - tc->mir_ring_t[tc->mir_tail & (TC_MIR_RING - 1)];
-    if (age > b)
-        b = age;
-    return b - tc->mir_base < tc->budget_nat;
+    if (tc->mir_nsamp == 0)
+        return tc->mir_inflight < TC_MIR_COLD;
+    int n = tc->mir_nsamp < TC_MIR_NWIN ? tc->mir_nsamp : TC_MIR_NWIN;
+    double tmin = tc->mir_tsamp[0];
+    for (int i = 1; i < n; i++)
+        if (tc->mir_tsamp[i] < tmin)
+            tmin = tc->mir_tsamp[i];
+    double theta = TC_MIR_K * tmin > tc->budget_nat ? TC_MIR_K * tmin : tc->budget_nat;
+    return (double) tc->mir_inflight / tc->mir_rate <= theta;
 }
 
 /* send one chunk from the head of q: an AM batch when enough small pieces are queued (always
@@ -1453,6 +1468,17 @@ void MPIDI_OFI_tc_watch_print(MPIR_Win * win, char *buf, int len)
              (int) MPIR_cc_get(MPIDIG_WIN(win, am_inflight_cnts)));
 }
 
+/* advance the mirror busy window to now (before the in-flight count changes) */
+static void mir_account(MPIDI_OFI_tc_t * tc, double now)
+{
+    if (tc->mir_inflight > 0) {
+        double dt = now - tc->mir_t_prev;
+        tc->mir_busy += dt;
+        tc->mir_nint += tc->mir_inflight * dt;
+    }
+    tc->mir_t_prev = now;
+}
+
 /* A mirror get to target is being issued: account it and return its ring slot for
  * MPIDI_OFI_tc_mirror_done (-1: no traffic control on this window). Called under the window's
  * vci lock. */
@@ -1466,7 +1492,9 @@ int MPIDI_OFI_tc_mirror_issue(MPIR_Win * win, int target)
     if (tc->mir_head - tc->mir_tail >= TC_MIR_RING)
         return -1;
     unsigned slot = tc->mir_head++ & (TC_MIR_RING - 1);
-    tc->mir_ring_t[slot] = tc_now_us();
+    double now = tc_now_us();
+    mir_account(tc, now);
+    tc->mir_ring_t[slot] = now;
     tc->mir_ring_tgt[slot] = target;
     tc->mir_ring_done[slot] = false;
     tc->out_mir[target]++;
@@ -1485,6 +1513,15 @@ void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot)
         return;
     double now = tc_now_us();
     double lat = now - tc->mir_ring_t[slot];
+    mir_account(tc, now);
+    tc->mir_win_done++;
+    if (tc->mir_busy * 1e3 >= MPIR_CVAR_CH4_RMA_TC_EST_WINDOW_NS && tc->mir_win_done >= 4) {
+        /* close the window: rate and a T_drain sample */
+        tc->mir_rate = tc->mir_win_done / tc->mir_busy;
+        tc->mir_tsamp[tc->mir_nsamp++ % TC_MIR_NWIN] = (tc->mir_nint / tc->mir_busy) / tc->mir_rate;
+        tc->mir_busy = tc->mir_nint = 0;
+        tc->mir_win_done = 0;
+    }
     tc->out_mir[tc->mir_ring_tgt[slot]]--;
     tc->mir_inflight--;
     tc->mir_ring_done[slot] = true;
@@ -1751,7 +1788,8 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
                 "cold_sends %lu am_batches %lu batch_pieces %lu singles %lu held_us_mean %.1f "
                 "queue_max %d sync_waits %lu sync_bursts %lu cntr_reads %lu probes %lu "
                 "batch_sizes_log2 %s mir_gets %lu mir_straight %lu mir_held %lu "
-                "mir_inflight_max %d mir_lat_mean %.1f mir_lat_base %.1f\n", win->comm_ptr->rank, tc->target_max, tc->budget_nat,
+                "mir_inflight_max %d mir_lat_mean %.1f mir_lat_base %.1f mir_rate %.4f "
+                "mir_tsamp %.1f mir_windows %d\n", win->comm_ptr->rank, tc->target_max, tc->budget_nat,
                 tc->budget_am, (unsigned long) tc->st.gets, (unsigned long) tc->st.straight,
                 (unsigned long) tc->st.held, (unsigned long) tc->st.cold_sends,
                 (unsigned long) tc->st.batches_am, (unsigned long) tc->st.batch_pieces,
@@ -1761,7 +1799,9 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
                 (unsigned long) tc->est.n_probes_done, sizes, (unsigned long) tc->st.mir_gets,
                 (unsigned long) tc->st.mir_straight, (unsigned long) tc->st.mir_held,
                 tc->st.mir_inflight_max,
-                tc->st.mir_done ? tc->st.mir_lat_sum / tc->st.mir_done : 0.0, tc->mir_base);
+                tc->st.mir_done ? tc->st.mir_lat_sum / tc->st.mir_done : 0.0, tc->mir_base,
+                tc->mir_rate, tc->mir_nsamp ? tc->mir_tsamp[(tc->mir_nsamp - 1) % TC_MIR_NWIN] : 0.0,
+                tc->mir_nsamp);
         fflush(stdout);
     }
 
