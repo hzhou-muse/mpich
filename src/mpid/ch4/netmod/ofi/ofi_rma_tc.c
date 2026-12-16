@@ -308,6 +308,8 @@ typedef struct MPIDI_OFI_tc {
     bool control;               /* false: observe only */
     double budget_nat, budget_am;       /* us */
     tc_queue_t **q;             /* per target, created when first needed */
+    tc_queue_t **qm;            /* per target mirror gets, a separate queue so that other gets
+                                 * to the target do not force them out */
     tc_queue_t *ready;          /* targets with queued gets */
     int *out_nat, *out_am;      /* per target in flight, from the completion rings */
     int *out_mir;               /* per target mirror gets in flight (exact) */
@@ -483,6 +485,7 @@ static int tc_get_state(MPIR_Win * win, MPIDI_OFI_tc_t ** tc_out)
                 tc->target_max = 4;
         }
         tc->q = MPL_calloc(n, sizeof(tc_queue_t *), MPL_MEM_RMA);
+        tc->qm = MPL_calloc(n, sizeof(tc_queue_t *), MPL_MEM_RMA);
         tc->out_nat = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->out_am = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->out_mir = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
@@ -490,7 +493,7 @@ static int tc_get_state(MPIR_Win * win, MPIDI_OFI_tc_t ** tc_out)
         tc->mir_ring_tgt = MPL_malloc(TC_MIR_RING * sizeof(int), MPL_MEM_RMA);
         tc->mir_ring_done = MPL_malloc(TC_MIR_RING * sizeof(bool), MPL_MEM_RMA);
         tc->cold_used = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
-        MPIR_ERR_CHKANDJUMP(!tc->q || !tc->out_nat || !tc->out_am || !tc->out_mir ||
+        MPIR_ERR_CHKANDJUMP(!tc->q || !tc->qm || !tc->out_nat || !tc->out_am || !tc->out_mir ||
                             !tc->mir_ring_t || !tc->mir_ring_tgt || !tc->mir_ring_done ||
                             !tc->cold_used, mpi_errno,
                             MPI_ERR_OTHER, "**nomem");
@@ -1238,8 +1241,9 @@ static void queue_unready(MPIDI_OFI_tc_t * tc, tc_queue_t * q)
 }
 
 /* Release queued gets while the backlog allows. force: -1 none, -2 all targets, else that
- * target: its queue goes out regardless of the budget. */
-static int dispatch(MPIDI_OFI_tc_t * tc, int force)
+ * target: its queue goes out regardless of the budget; force_mirror: whether a forced target's
+ * mirror queue goes out too. */
+static int dispatch_ex(MPIDI_OFI_tc_t * tc, int force, bool force_mirror)
 {
     int mpi_errno = MPI_SUCCESS;
     tc_queue_t *q, *tmp;
@@ -1251,7 +1255,7 @@ static int dispatch(MPIDI_OFI_tc_t * tc, int force)
     tc->dispatching = true;
     double now = tc_now_us();
     DL_FOREACH_SAFE(tc->ready, q, tmp) {
-        bool forced = force == -2 || force == q->target;
+        bool forced = force == -2 || (force == q->target && (force_mirror || !q->mirror));
         while (q->head < q->n) {
             if (!forced && !(q->mirror ? can_send_mir(tc, q->target, now) :
                              can_send(tc, q->target, q->native, now)))
@@ -1269,16 +1273,22 @@ static int dispatch(MPIDI_OFI_tc_t * tc, int force)
     goto fn_exit;
 }
 
+static int dispatch(MPIDI_OFI_tc_t * tc, int force)
+{
+    return dispatch_ex(tc, force, true);
+}
+
 static int append_entry(MPIDI_OFI_tc_t * tc, int target, MPIDI_av_entry_t * av, bool is_dev,
                         bool native, bool mirror, tc_entry_t * e)
 {
     int mpi_errno = MPI_SUCCESS;
-    tc_queue_t *q = tc->q[target];
+    tc_queue_t **qs = mirror ? tc->qm : tc->q;
+    tc_queue_t *q = qs[target];
     if (!q) {
         q = MPL_calloc(1, sizeof(tc_queue_t), MPL_MEM_RMA);
         MPIR_ERR_CHKANDJUMP(!q, mpi_errno, MPI_ERR_OTHER, "**nomem");
         q->target = target;
-        tc->q[target] = q;
+        qs[target] = q;
     }
     if (q->head == q->n) {
         /* empty: (re)join the ready list */
@@ -1377,12 +1387,6 @@ static int tc_get_mirror(MPIDI_OFI_tc_t * tc, tc_queue_t * q, bool queued, void 
         queued = q && q->head < q->n;
     }
 
-    if (queued && !q->mirror) {
-        /* a queue holds one kind: release the old kind first */
-        mpi_errno = dispatch(tc, target);
-        MPIR_ERR_CHECK(mpi_errno);
-        queued = false;
-    }
     if (!tc->control || (!queued && can_send_mir(tc, target, now))) {
         if (tc->control) {
             tc->st.straight++;
@@ -1526,7 +1530,9 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
     if (MPIDI_OFI_WIN(win).mirrors &&
         MPIDI_OFI_mirror_ok(origin_addr, origin_count, origin_datatype, target_rank,
                             target_count, target_datatype, win, winattr, request)) {
-        mpi_errno = tc_get_mirror(tc, q, queued, origin_addr, origin_count, origin_datatype,
+        tc_queue_t *qm = tc->qm[target_rank];
+        mpi_errno = tc_get_mirror(tc, qm, qm && qm->head < qm->n, origin_addr, origin_count,
+                                  origin_datatype,
                                   target_rank, target_disp, target_count, target_datatype, av,
                                   winattr, now);
         MPIR_ERR_CHECK(mpi_errno);
@@ -1585,9 +1591,9 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
     bool native = MPIDI_OFI_ENABLE_RMA && (winattr & MPIDI_WINATTR_NM_REACHABLE) &&
         (!is_dev || MPIDI_OFI_ENABLE_HMEM);
 
-    if (queued && (q->is_dev != is_dev || q->native != native || q->mirror)) {
+    if (queued && (q->is_dev != is_dev || q->native != native)) {
         /* a queue holds one kind: release the old kind first */
-        mpi_errno = dispatch(tc, target_rank);
+        mpi_errno = dispatch_ex(tc, target_rank, false);
         MPIR_ERR_CHECK(mpi_errno);
         queued = false;
     }
@@ -1645,7 +1651,8 @@ static bool sync_pending(MPIDI_OFI_tc_t * tc, int target)
     if (target < 0)
         return tc->ready != NULL;
     tc_queue_t *q = tc->q[target];
-    return q && q->head < q->n;
+    tc_queue_t *qm = tc->qm[target];
+    return (q && q->head < q->n) || (qm && qm->head < qm->n);
 }
 
 /* Synchronization: release all queued gets to target (all targets if < 0), still paced by the
@@ -1686,7 +1693,7 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
         tc_queue_t *q, *tmp;
         DL_FOREACH_SAFE(tc->ready, q, tmp) {
             if (!q->native && !q->mirror && (target < 0 || q->target == target)) {
-                mpi_errno = dispatch(tc, q->target);
+                mpi_errno = dispatch_ex(tc, q->target, false);
                 MPIR_ERR_CHECK(mpi_errno);
             }
         }
@@ -1803,8 +1810,13 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
             MPL_free(tc->q[i]->e);
             MPL_free(tc->q[i]);
         }
+        if (tc->qm[i]) {
+            MPL_free(tc->qm[i]->e);
+            MPL_free(tc->qm[i]);
+        }
     }
     MPL_free(tc->q);
+    MPL_free(tc->qm);
     MPL_free(tc->out_nat);
     MPL_free(tc->out_am);
     MPL_free(tc->out_mir);
