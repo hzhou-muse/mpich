@@ -257,10 +257,10 @@ cvars:
  * Mirror gets (MPIDI_OFI_mirror_get: large gets to a device window without HMEM, read from the
  * target's host mirror) are a third kind. They are never batched; each holds a bounce buffer
  * and progress work at the origin and does an RDMA read at the target NIC. Their latency is
- * measured per op (issue time in the mirror context, MPIDI_OFI_tc_mirror_done at completion).
- * A mirror get waits while the queueing delay, the window's mirror backlog (latest latency, or
- * the time since the last completion if longer) minus the lowest latency seen, exceeds the
- * budget: another large get goes out only when it will not just queue behind the others. Mirror
+ * measured per op: MPIDI_OFI_tc_mirror_issue records the issue time in a ring slot that the
+ * mirror context keeps, MPIDI_OFI_tc_mirror_done retires it. A mirror get waits while the
+ * queueing delay, the window's mirror backlog (latest latency, or the age of the oldest mirror
+ * get in flight if larger) minus the lowest latency seen, exceeds the budget: another large get goes out only when it will not just queue behind the others. Mirror
  * reads count with native ones against TARGET_MAX, and mirror queues stay paced at sync (their
  * completions run in this vci's netmod progress). */
 
@@ -311,9 +311,14 @@ typedef struct MPIDI_OFI_tc {
     tc_queue_t *ready;          /* targets with queued gets */
     int *out_nat, *out_am;      /* per target in flight, from the completion rings */
     int *out_mir;               /* per target mirror gets in flight (exact) */
-    /* mirror gets: in flight, latest and lowest latency, last completion (us) */
+    /* mirror gets: in flight, latest and lowest latency (us); ring of issue times in issue
+     * order, [tail, head), with a done flag per slot (completions may come out of order) */
     int mir_inflight;
-    double mir_lat, mir_lat_t, mir_base, mir_t_done;
+    double mir_lat, mir_lat_t, mir_base;
+    double *mir_ring_t;
+    int *mir_ring_tgt;
+    bool *mir_ring_done;
+    unsigned mir_head, mir_tail;
     int *cold_used;             /* per target gets sent before a latency estimate existed */
     tc_flight_t *flights;
     bool registered;
@@ -407,6 +412,8 @@ typedef struct MPIDI_OFI_tc {
     } ep;
 } MPIDI_OFI_tc_t;
 
+#define TC_MIR_RING 4096        /* mirror gets in flight per window at most (power of 2) */
+
 static int tc_poll(MPIDI_OFI_async_t * entry);
 static int est_init(struct MPIDI_OFI_tc *tc);
 static void est_update(struct MPIDI_OFI_tc *tc, bool from_poll, double now);
@@ -479,8 +486,12 @@ static int tc_get_state(MPIR_Win * win, MPIDI_OFI_tc_t ** tc_out)
         tc->out_nat = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->out_am = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->out_mir = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
+        tc->mir_ring_t = MPL_malloc(TC_MIR_RING * sizeof(double), MPL_MEM_RMA);
+        tc->mir_ring_tgt = MPL_malloc(TC_MIR_RING * sizeof(int), MPL_MEM_RMA);
+        tc->mir_ring_done = MPL_malloc(TC_MIR_RING * sizeof(bool), MPL_MEM_RMA);
         tc->cold_used = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         MPIR_ERR_CHKANDJUMP(!tc->q || !tc->out_nat || !tc->out_am || !tc->out_mir ||
+                            !tc->mir_ring_t || !tc->mir_ring_tgt || !tc->mir_ring_done ||
                             !tc->cold_used, mpi_errno,
                             MPI_ERR_OTHER, "**nomem");
         mpi_errno = est_init(tc);
@@ -1029,13 +1040,7 @@ static int issue_now(MPIDI_OFI_tc_t * tc, void *origin_addr, MPI_Aint origin_cou
     MPIR_Request *preq = NULL;
     bool probe = false;
     if (mirror) {
-        /* accounted per op: out_mir here, MPIDI_OFI_tc_mirror_done at completion */
-        if (tc->mir_inflight == 0)
-            tc->mir_t_done = t_issue;   /* a new burst: no stall yet */
-        tc->out_mir[target]++;
-        tc->mir_inflight++;
-        if (tc->mir_inflight > tc->st.mir_inflight_max)
-            tc->st.mir_inflight_max = tc->mir_inflight;
+        /* accounted per op by MPIDI_OFI_tc_mirror_issue/_done, called by the mirror get */
         return MPIDI_OFI_get_direct(origin_addr, origin_count, origin_datatype, target,
                                     target_disp, target_count, target_datatype, tc->win, av,
                                     winattr, NULL);
@@ -1182,13 +1187,16 @@ static bool can_send_mir(MPIDI_OFI_tc_t * tc, int t, double now)
     if (MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY > 0 &&
         tc->mir_inflight >= MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY)
         return false;   /* hold here rather than in the mirror's own backstop queue */
+    if (tc->mir_head - tc->mir_tail >= TC_MIR_RING)
+        return false;   /* ring full (an old get still in flight) */
     if (tc->mir_lat_t == 0) {
         int c = MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET > 0 ? MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET : 1;
         return tc->mir_inflight < c;
     }
     double b = tc->mir_lat;
-    if (now - tc->mir_t_done > b)
-        b = now - tc->mir_t_done;
+    double age = now - tc->mir_ring_t[tc->mir_tail & (TC_MIR_RING - 1)];
+    if (age > b)
+        b = age;
     return b - tc->mir_base < tc->budget_nat;
 }
 
@@ -1417,31 +1425,73 @@ static int tc_get_mirror(MPIDI_OFI_tc_t * tc, tc_queue_t * q, bool queued, void 
 
 /* -- interface -- */
 
-double MPIDI_OFI_tc_now(void)
+/* TEST-ONLY: TC state for the mirror watchdog */
+void MPIDI_OFI_tc_watch_print(MPIR_Win * win, char *buf, int len)
 {
-    return tc_now_us();
+    MPIDI_OFI_tc_t *tc = MPIDI_OFI_WIN(win).tc;
+    if (!tc) {
+        snprintf(buf, len, "tc none");
+        return;
+    }
+    int nq = 0, held = 0, mirq = 0;
+    for (tc_queue_t * q = tc->ready; q; q = q->next) {
+        nq++;
+        held += q->n - q->head;
+        mirq += q->mirror;
+    }
+    double now = tc_now_us();
+    snprintf(buf, len, "tc ready_q %d (mirror %d) held %d mir_inflight %d ring %u lat %.1f base %.1f "
+             "oldest_age %.1f registered %d dispatching %d flights %d am_inflight %d",
+             nq, mirq, held, tc->mir_inflight, tc->mir_head - tc->mir_tail, tc->mir_lat,
+             tc->mir_base, tc->mir_head != tc->mir_tail ?
+             now - tc->mir_ring_t[tc->mir_tail & (TC_MIR_RING - 1)] : 0.0, tc->registered,
+             tc->dispatching, tc->flights != NULL,
+             (int) MPIR_cc_get(MPIDIG_WIN(win, am_inflight_cnts)));
 }
 
-/* A mirror get issued at t_issue (MPIDI_OFI_tc_now) completed. Called from the mirror get's
- * completion, in progress under the window's vci lock. */
-void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int target, double t_issue)
+/* A mirror get to target is being issued: account it and return its ring slot for
+ * MPIDI_OFI_tc_mirror_done (-1: no traffic control on this window). Called under the window's
+ * vci lock. */
+int MPIDI_OFI_tc_mirror_issue(MPIR_Win * win, int target)
 {
     MPIDI_OFI_tc_t *tc = MPIDI_OFI_WIN(win).tc;
     if (!tc)
+        return -1;
+    /* can_send_mir keeps the ring from overflowing; a get issued past it (forced at sync) goes
+     * unaccounted */
+    if (tc->mir_head - tc->mir_tail >= TC_MIR_RING)
+        return -1;
+    unsigned slot = tc->mir_head++ & (TC_MIR_RING - 1);
+    tc->mir_ring_t[slot] = tc_now_us();
+    tc->mir_ring_tgt[slot] = target;
+    tc->mir_ring_done[slot] = false;
+    tc->out_mir[target]++;
+    tc->mir_inflight++;
+    if (tc->mir_inflight > tc->st.mir_inflight_max)
+        tc->st.mir_inflight_max = tc->mir_inflight;
+    return (int) slot;
+}
+
+/* The mirror get in ring slot completed. Called from its completion, in progress under the
+ * window's vci lock. */
+void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot)
+{
+    MPIDI_OFI_tc_t *tc = MPIDI_OFI_WIN(win).tc;
+    if (!tc || slot < 0)
         return;
     double now = tc_now_us();
-    tc->out_mir[target]--;
+    double lat = now - tc->mir_ring_t[slot];
+    tc->out_mir[tc->mir_ring_tgt[slot]]--;
     tc->mir_inflight--;
-    tc->mir_t_done = now;
-    if (t_issue > 0) {
-        double lat = now - t_issue;
-        tc->mir_lat = lat;
-        tc->mir_lat_t = now;
-        if (tc->mir_base == 0 || lat < tc->mir_base)
-            tc->mir_base = lat;
-        tc->st.mir_lat_sum += lat;
-        tc->st.mir_done++;
-    }
+    tc->mir_ring_done[slot] = true;
+    while (tc->mir_tail != tc->mir_head && tc->mir_ring_done[tc->mir_tail & (TC_MIR_RING - 1)])
+        tc->mir_tail++;
+    tc->mir_lat = lat;
+    tc->mir_lat_t = now;
+    if (tc->mir_base == 0 || lat < tc->mir_base)
+        tc->mir_base = lat;
+    tc->st.mir_lat_sum += lat;
+    tc->st.mir_done++;
 }
 
 int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype origin_datatype,
@@ -1758,6 +1808,9 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
     MPL_free(tc->out_nat);
     MPL_free(tc->out_am);
     MPL_free(tc->out_mir);
+    MPL_free(tc->mir_ring_t);
+    MPL_free(tc->mir_ring_tgt);
+    MPL_free(tc->mir_ring_done);
     MPL_free(tc->cold_used);
     MPL_free(tc);
     MPIDI_OFI_WIN(win).tc = NULL;

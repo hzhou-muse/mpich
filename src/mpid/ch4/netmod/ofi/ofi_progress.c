@@ -55,5 +55,9 @@ int MPIDI_OFI_async_progress(int vci, int *made_progress)
     }
 
     MPIDI_OFI_global.per_vci[vci].async_polling = false;
+    {
+        void MPIDI_OFI_mirror_watch(void);      /* TEST-ONLY */
+        MPIDI_OFI_mirror_watch();
+    }
     return MPI_SUCCESS;
 }

@@ -368,8 +368,8 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
                      MPI_Datatype target_datatype, MPIR_Win * win, MPIDI_av_entry_t * av,
                      MPIDI_winattr_t winattr, MPIR_Request ** request);
 int MPIDI_OFI_tc_flush(MPIR_Win * win, int target);
-double MPIDI_OFI_tc_now(void);
-void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int target, double t_issue);
+int MPIDI_OFI_tc_mirror_issue(MPIR_Win * win, int target);
+void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot);
 int MPIDI_OFI_tc_free(MPIR_Win * win);
 int MPIDI_OFI_async_progress(int vci, int *made_progress);
 #define MPIDI_OFI_async_get_state(entry) ((entry)->state)

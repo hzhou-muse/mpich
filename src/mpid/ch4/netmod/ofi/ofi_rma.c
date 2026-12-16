@@ -561,6 +561,12 @@ void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
 
 #define MST_MAX(a, b) do { if ((b) > (a)) (a) = (b); } while (0)
 
+/* TEST-ONLY hang watchdog, called from MPIDI_OFI_async_progress: if mirror gets are outstanding
+ * (as origin or target) and none completed for 3 s, print the state every 3 s */
+static MPIR_Win *mst_watch_win;
+static double mst_last_activity, mst_last_report;
+void MPIDI_OFI_tc_watch_print(MPIR_Win * win, char *buf, int len);
+
 struct MPIDI_OFI_mirror_get {
     MPIR_Win *win;
     int target_rank;
@@ -569,7 +575,7 @@ struct MPIDI_OFI_mirror_get {
     MPI_Aint target_offset;
     MPIR_Request *req;
     struct MPIDI_OFI_mirror_get *next;  /* in MPIDI_OFI_WIN(win).mirror_pending */
-    double t_issue;             /* traffic control clock (us) when issued, if tc is on */
+    int tc_slot;                /* traffic control ring slot, -1 if none */
     double t_send, t_ack;       /* TEST-ONLY */
 };
 
@@ -596,6 +602,8 @@ static int mirror_get_send(struct MPIDI_OFI_mirror_get *origin_context)
     am_hdr.target_offset = origin_context->target_offset;
 
     MPIDI_OFI_WIN(win).mirror_infly++;
+    mst_watch_win = win;
+    mst_last_activity = mst_now();
     if (mst_on) {
         origin_context->t_send = mst_now();
     }
@@ -649,7 +657,6 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
 
     /* not an MPIDIG AM op: traffic control accounts mirror gets itself */
     MPIDIG_win_cmpl_cnts_incr_noam(win, target_rank, NULL);
-    origin_context->t_issue = MPIDI_OFI_WIN(win).tc ? MPIDI_OFI_tc_now() : 0;
 
     mst_init();
     if (mst_on) {
@@ -660,6 +667,7 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
     /* keep at most MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY in flight; the rest wait in a FIFO
      * and go out from rdmaread_completion */
     MPID_THREAD_CS_ENTER(VCI, MPIDI_VCI_LOCK(vci));
+    origin_context->tc_slot = MPIDI_OFI_tc_mirror_issue(win, target_rank);
     if (MPIDI_OFI_WIN(win).mirror_infly < MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY ||
         MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY <= 0) {
         mpi_errno = mirror_get_send(origin_context);
@@ -759,10 +767,9 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     p->vci_target = MPIDIG_AM_ATTR_DST_VCI(attr);
     p->async_req = async_req;
     p->t_arrive = t_arrive;
-    if (mst_on) {
-        mst.tgt_pending++;
-        MST_MAX(mst.tgt_pending_max, mst.tgt_pending);
-    }
+    mst.tgt_pending++;
+    MST_MAX(mst.tgt_pending_max, mst.tgt_pending);
+    mst_watch_win = win;
 
     /* AM handlers run under the lock of the target vci */
     mpi_errno = MPIDI_OFI_async_add(p->vci_target, target_mirror_copy_poll, p);
@@ -795,10 +802,11 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
                                       &am_hdr, sizeof(am_hdr), p->vci_target, p->vci_origin);
         MPIR_Assertp(rc == MPI_SUCCESS);
 
+        mst.tgt_pending--;
+        mst_last_activity = mst_now();
         if (mst_on) {
             double d = mst_now() - p->t_arrive;
             mst.n_req++;
-            mst.tgt_pending--;
             mst.t_target_sum += d;
             MST_MAX(mst.t_target_max, d);
         }
@@ -879,11 +887,10 @@ static int rdmaread_completion(void *context)
     int target_rank = origin_context->target_rank;
 
     MPIDIG_win_cmpl_cnts_decr(win, target_rank);
-    if (MPIDI_OFI_WIN(win).tc) {
-        MPIDI_OFI_tc_mirror_done(win, target_rank, origin_context->t_issue);
-    }
+    MPIDI_OFI_tc_mirror_done(win, origin_context->tc_slot);
     /* runs in progress under the am_vci lock: free the slot, send the next waiting get */
     MPIDI_OFI_WIN(win).mirror_infly--;
+    mst_last_activity = mst_now();
     struct MPIDI_OFI_mirror_get *next = MPIDI_OFI_WIN(win).mirror_pending_head;
     if (next) {
         MPIDI_OFI_WIN(win).mirror_pending_head = next->next;
@@ -905,4 +912,30 @@ static int rdmaread_completion(void *context)
     MPL_free(origin_context);
 
     return MPI_SUCCESS;
+}
+
+void MPIDI_OFI_mirror_watch(void)
+{
+    MPIR_Win *win = mst_watch_win;
+    if (!win)
+        return;
+    double now = mst_now();
+    long pend = 0;
+    for (struct MPIDI_OFI_mirror_get * c = MPIDI_OFI_WIN(win).mirror_pending_head; c; c = c->next)
+        pend++;
+    if (MPIDI_OFI_WIN(win).mirror_infly == 0 && pend == 0 && mst.tgt_pending == 0) {
+        mst_last_activity = now;
+        return;
+    }
+    if (now - mst_last_activity < 3e6 || now - mst_last_report < 3e6)
+        return;
+    mst_last_report = now;
+    char tcbuf[512] = "";
+    MPIDI_OFI_tc_watch_print(win, tcbuf, sizeof(tcbuf));
+    printf("MIRROR_WATCH rank %d idle_s %.1f infly %d backstop_pending %ld tgt_pending %ld "
+           "local_cmpl %d remote_cmpl %d asyncq %ld %s\n", win->comm_ptr->rank,
+           (now - mst_last_activity) * 1e-6, MPIDI_OFI_WIN(win).mirror_infly, pend,
+           mst.tgt_pending, MPIR_cc_get(MPIDIG_WIN(win, local_cmpl_cnts)),
+           MPIR_cc_get(MPIDIG_WIN(win, remote_cmpl_cnts)), MPIDI_OFI_async_q_len, tcbuf);
+    fflush(stdout);
 }
