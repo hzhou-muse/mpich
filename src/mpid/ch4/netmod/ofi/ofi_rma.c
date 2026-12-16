@@ -522,6 +522,31 @@ struct mst {
 };
 static struct mst mst;
 static long mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack;      /* TEST-ONLY watch */
+static int *mw_a_sent, *mw_a_acked, *mw_a_recv, *mw_a_acksent, mw_n;   /* per peer */
+static void mw_arr(MPIR_Win * win)
+{
+    if (!mw_a_sent) {
+        mw_n = win->comm_ptr->local_size;
+        mw_a_sent = MPL_calloc(4 * mw_n, sizeof(int), MPL_MEM_OTHER);
+        mw_a_acked = mw_a_sent + mw_n;
+        mw_a_recv = mw_a_sent + 2 * mw_n;
+        mw_a_acksent = mw_a_sent + 3 * mw_n;
+    }
+}
+static void mw_print_arr(int rank)
+{
+    if (!mw_a_sent)
+        return;
+    char *names[4] = { "sent", "acked", "recv", "acksent" };
+    for (int k = 0; k < 4; k++) {
+        char buf[4096];
+        int off = snprintf(buf, sizeof(buf), "MW_ARR rank %d %s", rank, names[k]);
+        for (int i = 0; i < mw_n && off < (int) sizeof(buf) - 16; i++)
+            off += snprintf(buf + off, sizeof(buf) - off, " %d", mw_a_sent[k * mw_n + i]);
+        printf("%s\n", buf);
+    }
+    fflush(stdout);
+}
 extern long MPIDI_OFI_async_q_len, MPIDI_OFI_async_q_max, MPIDI_OFI_async_polls;
 static double mst_now(void)
 {
@@ -607,6 +632,8 @@ static int mirror_get_send(struct MPIDI_OFI_mirror_get *origin_context)
 
     MPIDI_OFI_WIN(win).mirror_infly++;
     mw_sent++;
+    mw_arr(win);
+    mw_a_sent[target_rank]++;
     mst_watch_win = win;
     mst_last_activity = mst_now();
     if (mst_on) {
@@ -726,6 +753,8 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
 
     mst_init();
     mw_tgt_recv++;
+    mw_arr(win);
+    mw_a_recv[msg_hdr->origin_rank]++;
     double t_arrive = mst_on ? mst_now() : 0;
     if (mst_copy_mode != 0) {
         /* TEST-ONLY: blocking copy (or none), ack right away */
@@ -809,6 +838,7 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
         MPIR_Assertp(rc == MPI_SUCCESS);
 
         mw_tgt_ack++;
+        mw_a_acksent[p->origin_rank]++;
         mst.tgt_pending--;
         mst_last_activity = mst_now();
         if (mst_on) {
@@ -847,6 +877,7 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     MPI_Aint target_offset = origin_context->target_offset;
 
     mw_acked++;
+    mw_a_acked[target_rank]++;
     if (mst_on) {
         origin_context->t_ack = mst_now();
         double d = origin_context->t_ack - origin_context->t_send;
@@ -940,11 +971,17 @@ void MPIDI_OFI_mirror_watch(void)
             printf("MIRROR_IDLE rank %d sent %ld acked %ld done %ld tgt_recv %ld tgt_ack %ld\n",
                    win->comm_ptr->rank, mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack);
             fflush(stdout);
+            mw_print_arr(win->comm_ptr->rank);
         }
         return;
     }
     if (now - mst_last_activity < 3e6 || now - mst_last_report < 3e6)
         return;
+    static int arr_reported;
+    if (!arr_reported) {
+        arr_reported = 1;
+        mw_print_arr(win->comm_ptr->rank);
+    }
     mst_last_report = now;
     char tcbuf[512] = "";
     MPIDI_OFI_tc_watch_print(win, tcbuf, sizeof(tcbuf));

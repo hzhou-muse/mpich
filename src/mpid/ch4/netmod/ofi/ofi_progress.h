@@ -120,6 +120,10 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_NM_progress(int vci, int *made_progress)
         mpi_errno = MPIDI_OFI_async_progress(vci, made_progress);
         MPIR_ERR_CHECK(mpi_errno);
     }
+    {
+        void MPIDI_OFI_mirror_watch(void);      /* TEST-ONLY */
+        MPIDI_OFI_mirror_watch();
+    }
 
   fn_exit:
     MPIR_FUNC_EXIT;
