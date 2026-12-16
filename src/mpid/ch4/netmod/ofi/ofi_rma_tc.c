@@ -222,6 +222,19 @@ cvars:
         it is not an Rget) carries its own completion, and its latency is measured.
         0 turns probes off.
 
+    - name        : MPIR_CVAR_CH4_RMA_TC_MIRROR_PROGRESS_NS
+      category    : CH4
+      type        : int
+      default     : 20000
+      class       : none
+      verbosity   : MPI_T_VERBOSITY_USER_BASIC
+      scope       : MPI_T_SCOPE_LOCAL
+      description : >-
+        On a window with mirror gets (MPIR_CVAR_OFI_ENABLE_WIN_MIRROR), RMA traffic control
+        runs netmod progress from MPI_Get at most once per this interval, in ns, 0 for never.
+        A mirror get needs its target to handle the request and its origin to handle the ack,
+        both in progress, while a process that only issues gets does not otherwise progress.
+
     - name        : MPIR_CVAR_CH4_RMA_TC_TRACE_RANK
       category    : CH4
       type        : int
@@ -333,6 +346,7 @@ typedef struct MPIDI_OFI_tc {
     int mir_nsamp;
     double mir_tmin;            /* lowest T_drain sample since the last whole-window sync, 0: none */
     int mir_credit;             /* mirror gets that may be issued, from completions */
+    double mir_t_prog;          /* last progress run for mirror requests and acks (us) */
     double *mir_ring_t;
     int *mir_ring_tgt;
     bool *mir_ring_done;
@@ -1577,6 +1591,18 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
         int raw = (int) (tc->est.last_issued - tc->est.nat_done);
         if (raw > tc->ep.raw_max)
             tc->ep.raw_max = raw;
+    }
+
+    if (MPIDI_OFI_WIN(win).mirrors && tc->control && MPIR_CVAR_CH4_RMA_TC_MIRROR_PROGRESS_NS > 0 &&
+        (now - tc->mir_t_prog) * 1e3 >= MPIR_CVAR_CH4_RMA_TC_MIRROR_PROGRESS_NS) {
+        /* Other processes' mirror requests to this one, and the acks of its own mirror gets,
+         * are handled only in progress. A process that keeps issuing gets would otherwise
+         * leave them waiting until it holds a get or syncs. */
+        int made_progress = 0;
+        mpi_errno = MPIDI_NM_progress(tc->vci, &made_progress);
+        MPIR_ERR_CHECK(mpi_errno);
+        now = tc_now_us();
+        tc->mir_t_prog = now;
     }
 
     tc_queue_t *q = tc->q[target_rank];
