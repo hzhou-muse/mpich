@@ -1357,6 +1357,18 @@ static int tc_get_mirror(MPIDI_OFI_tc_t * tc, tc_queue_t * q, bool queued, void 
     MPIDI_Datatype_check_size(target_datatype, target_count, len);
     tc->st.mir_gets++;
 
+    if (tc->control && tc->mir_inflight > 0) {
+        /* Mirror gets complete only through progress at the origin (the ack handler, the read
+         * completion, the copy to the device). Without it they would sit until the next sync
+         * and their measured latency would be the application's time between syncs. Gets go
+         * out from the application's loop, so progress here. */
+        int made_progress = 0;
+        mpi_errno = MPIDI_NM_progress(tc->vci, &made_progress);
+        MPIR_ERR_CHECK(mpi_errno);
+        now = tc_now_us();
+        queued = q && q->head < q->n;
+    }
+
     if (queued && !q->mirror) {
         /* a queue holds one kind: release the old kind first */
         mpi_errno = dispatch(tc, target);
