@@ -219,6 +219,14 @@ static int win_allgather_mirrors(MPIR_Win * win)
         goto fn_fail;
     }
     MPIDI_OFI_WIN(win).mirrors = mirrors;
+    if (comm_ptr->rank == 0 && getenv("MPIR_MIRROR_REPORT")) {      /* TEST-ONLY */
+        int n = 0;
+        for (int i = 0; i < comm_ptr->local_size; i++)
+            n += mirrors[i].base != 0;
+        printf("MIRROR_REPORT %d of %d ranks have a mirror (win size %ld on rank 0)\n", n,
+               comm_ptr->local_size, (long) win->size);
+        fflush(stdout);
+    }
 
   fn_exit:
     return mpi_errno;
