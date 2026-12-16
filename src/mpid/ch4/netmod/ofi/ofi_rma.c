@@ -569,6 +569,7 @@ struct MPIDI_OFI_mirror_get {
     MPI_Aint target_offset;
     MPIR_Request *req;
     struct MPIDI_OFI_mirror_get *next;  /* in MPIDI_OFI_WIN(win).mirror_pending */
+    double t_issue;             /* traffic control clock (us) when issued, if tc is on */
     double t_send, t_ack;       /* TEST-ONLY */
 };
 
@@ -646,7 +647,9 @@ int MPIDI_OFI_mirror_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype 
 
     origin_context->next = NULL;
 
-    MPIDIG_win_cmpl_cnts_incr(win, target_rank, NULL);
+    /* not an MPIDIG AM op: traffic control accounts mirror gets itself */
+    MPIDIG_win_cmpl_cnts_incr_noam(win, target_rank, NULL);
+    origin_context->t_issue = MPIDI_OFI_WIN(win).tc ? MPIDI_OFI_tc_now() : 0;
 
     mst_init();
     if (mst_on) {
@@ -876,6 +879,9 @@ static int rdmaread_completion(void *context)
     int target_rank = origin_context->target_rank;
 
     MPIDIG_win_cmpl_cnts_decr(win, target_rank);
+    if (MPIDI_OFI_WIN(win).tc) {
+        MPIDI_OFI_tc_mirror_done(win, target_rank, origin_context->t_issue);
+    }
     /* runs in progress under the am_vci lock: free the slot, send the next waiting get */
     MPIDI_OFI_WIN(win).mirror_infly--;
     struct MPIDI_OFI_mirror_get *next = MPIDI_OFI_WIN(win).mirror_pending_head;

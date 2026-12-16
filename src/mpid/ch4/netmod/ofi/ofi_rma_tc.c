@@ -252,7 +252,17 @@ cvars:
  * and per-target in-flight counts (FIFO completion assumed). Backlog of a target = max(E1L or
  * the age of the oldest get still in flight, the latency or current age of the target's probe).
  * AM ops use the same scheme with MPIDIG's off-node AM counters. Before any latency is known,
- * COLD_BUDGET gets per target go straight. */
+ * COLD_BUDGET gets per target go straight.
+ *
+ * Mirror gets (MPIDI_OFI_mirror_get: large gets to a device window without HMEM, read from the
+ * target's host mirror) are a third kind. They are never batched; each holds a bounce buffer
+ * and progress work at the origin and does an RDMA read at the target NIC. Their latency is
+ * measured per op (issue time in the mirror context, MPIDI_OFI_tc_mirror_done at completion).
+ * A mirror get waits while the queueing delay, the window's mirror backlog (latest latency, or
+ * the time since the last completion if longer) minus the lowest latency seen, exceeds the
+ * budget: another large get goes out only when it will not just queue behind the others. Mirror
+ * reads count with native ones against TARGET_MAX, and mirror queues stay paced at sync (their
+ * completions run in this vci's netmod progress). */
 
 typedef struct tc_entry {
     void *origin_addr;
@@ -274,6 +284,7 @@ typedef struct tc_queue {
     MPIDI_av_entry_t *av;
     bool is_dev;                /* origin buffers in device memory */
     bool native;                /* entries would go native if issued alone */
+    bool mirror;                /* entries are mirror gets */
     int head, n, cap;
     MPI_Aint bytes;             /* bytes queued */
     tc_entry_t *e;
@@ -299,6 +310,10 @@ typedef struct MPIDI_OFI_tc {
     tc_queue_t **q;             /* per target, created when first needed */
     tc_queue_t *ready;          /* targets with queued gets */
     int *out_nat, *out_am;      /* per target in flight, from the completion rings */
+    int *out_mir;               /* per target mirror gets in flight (exact) */
+    /* mirror gets: in flight, latest and lowest latency, last completion (us) */
+    int mir_inflight;
+    double mir_lat, mir_lat_t, mir_base, mir_t_done;
     int *cold_used;             /* per target gets sent before a latency estimate existed */
     tc_flight_t *flights;
     bool registered;
@@ -376,6 +391,9 @@ typedef struct MPIDI_OFI_tc {
         uint64_t gets, straight, held, cold_sends;
         uint64_t batches_am, batch_pieces, singles;
         uint64_t sync_waits, sync_bursts;
+        uint64_t mir_gets, mir_straight, mir_held, mir_done;
+        int mir_inflight_max;
+        double mir_lat_sum;
         double held_us;
         int queue_max;
         uint64_t batch_sizes[12];       /* AM batch sizes, log2 buckets */
@@ -460,8 +478,10 @@ static int tc_get_state(MPIR_Win * win, MPIDI_OFI_tc_t ** tc_out)
         tc->q = MPL_calloc(n, sizeof(tc_queue_t *), MPL_MEM_RMA);
         tc->out_nat = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->out_am = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
+        tc->out_mir = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
         tc->cold_used = MPL_calloc(n, sizeof(int), MPL_MEM_RMA);
-        MPIR_ERR_CHKANDJUMP(!tc->q || !tc->out_nat || !tc->out_am || !tc->cold_used, mpi_errno,
+        MPIR_ERR_CHKANDJUMP(!tc->q || !tc->out_nat || !tc->out_am || !tc->out_mir ||
+                            !tc->cold_used, mpi_errno,
                             MPI_ERR_OTHER, "**nomem");
         mpi_errno = est_init(tc);
         MPIR_ERR_CHECK(mpi_errno);
@@ -1001,12 +1021,25 @@ static void reap_flights(MPIDI_OFI_tc_t * tc)
 static int issue_now(MPIDI_OFI_tc_t * tc, void *origin_addr, MPI_Aint origin_count,
                      MPI_Datatype origin_datatype, int target, MPI_Aint target_disp,
                      MPI_Aint target_count, MPI_Datatype target_datatype, MPIDI_av_entry_t * av,
-                     MPIDI_winattr_t winattr, MPIR_Request ** request, MPI_Aint len, double t_issue)
+                     MPIDI_winattr_t winattr, MPIR_Request ** request, MPI_Aint len, double t_issue,
+                     bool mirror)
 {
     int mpi_errno = MPI_SUCCESS;
     struct tc_est *e = &tc->est;
     MPIR_Request *preq = NULL;
     bool probe = false;
+    if (mirror) {
+        /* accounted per op: out_mir here, MPIDI_OFI_tc_mirror_done at completion */
+        if (tc->mir_inflight == 0)
+            tc->mir_t_done = t_issue;   /* a new burst: no stall yet */
+        tc->out_mir[target]++;
+        tc->mir_inflight++;
+        if (tc->mir_inflight > tc->st.mir_inflight_max)
+            tc->st.mir_inflight_max = tc->mir_inflight;
+        return MPIDI_OFI_get_direct(origin_addr, origin_count, origin_datatype, target,
+                                    target_disp, target_count, target_datatype, tc->win, av,
+                                    winattr, NULL);
+    }
     if (e->probe_req && !request && --e->probe_countdown <= 0 && !e->probe_req[target] &&
         target != MPIDIU_win_comm_rank(tc->win, winattr)) {
         probe = true;
@@ -1039,7 +1072,8 @@ static int issue_single(MPIDI_OFI_tc_t * tc, tc_queue_t * q, tc_entry_t * e, dou
     MPIR_Request *ireq = NULL;
     mpi_errno = issue_now(tc, e->origin_addr, e->origin_count, e->origin_datatype, q->target,
                           e->target_disp, e->target_count, e->target_datatype, q->av,
-                          MPIDI_WIN(tc->win, winattr), e->ureq ? &ireq : NULL, e->len, now);
+                          MPIDI_WIN(tc->win, winattr), e->ureq ? &ireq : NULL, e->len, now,
+                          q->mirror);
     MPIR_ERR_CHECK(mpi_errno);
     if (e->ureq) {
         mpi_errno = add_flight(tc, ireq, 1, e, NULL);
@@ -1138,6 +1172,26 @@ static bool can_send(MPIDI_OFI_tc_t * tc, int t, bool native, double now)
     return b < (native ? tc->budget_nat : tc->budget_am);
 }
 
+/* mirror gets: see the description at the top */
+static bool can_send_mir(MPIDI_OFI_tc_t * tc, int t, double now)
+{
+    if (tc->mir_inflight <= 0)
+        return true;    /* nothing in flight: never hold back */
+    if (tc->out_mir[t] + tc->out_nat[t] >= tc->target_max)
+        return false;   /* reads at the target NIC */
+    if (MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY > 0 &&
+        tc->mir_inflight >= MPIR_CVAR_OFI_WIN_MIRROR_MAX_INFLY)
+        return false;   /* hold here rather than in the mirror's own backstop queue */
+    if (tc->mir_lat_t == 0) {
+        int c = MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET > 0 ? MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET : 1;
+        return tc->mir_inflight < c;
+    }
+    double b = tc->mir_lat;
+    if (now - tc->mir_t_done > b)
+        b = now - tc->mir_t_done;
+    return b - tc->mir_base < tc->budget_nat;
+}
+
 /* send one chunk from the head of q: an AM batch when enough small pieces are queued (always
  * on the AM path), else one get */
 static int issue_chunk(MPIDI_OFI_tc_t * tc, tc_queue_t * q, double now)
@@ -1147,7 +1201,7 @@ static int issue_chunk(MPIDI_OFI_tc_t * tc, tc_queue_t * q, double now)
     tc_entry_t *e = &q->e[q->head];
     int m = 1;
     MPI_Aint bytes = e[0].len;
-    bool am = avail >= 2 && (!q->native || avail >= queue_nam(q));
+    bool am = !q->mirror && avail >= 2 && (!q->native || avail >= queue_nam(q));
     if (am) {
         MPI_Aint limit = tc_batch_bytes();
         while (m < avail && m < MPIR_CVAR_CH4_RMA_TC_BATCH_MAX && bytes + e[m].len <= limit) {
@@ -1191,7 +1245,8 @@ static int dispatch(MPIDI_OFI_tc_t * tc, int force)
     DL_FOREACH_SAFE(tc->ready, q, tmp) {
         bool forced = force == -2 || force == q->target;
         while (q->head < q->n) {
-            if (!forced && !can_send(tc, q->target, q->native, now))
+            if (!forced && !(q->mirror ? can_send_mir(tc, q->target, now) :
+                             can_send(tc, q->target, q->native, now)))
                 break;
             mpi_errno = issue_chunk(tc, q, now);
             MPIR_ERR_CHECK(mpi_errno);
@@ -1207,7 +1262,7 @@ static int dispatch(MPIDI_OFI_tc_t * tc, int force)
 }
 
 static int append_entry(MPIDI_OFI_tc_t * tc, int target, MPIDI_av_entry_t * av, bool is_dev,
-                        bool native, tc_entry_t * e)
+                        bool native, bool mirror, tc_entry_t * e)
 {
     int mpi_errno = MPI_SUCCESS;
     tc_queue_t *q = tc->q[target];
@@ -1224,6 +1279,7 @@ static int append_entry(MPIDI_OFI_tc_t * tc, int target, MPIDI_av_entry_t * av, 
         q->av = av;
         q->is_dev = is_dev;
         q->native = native;
+        q->mirror = mirror;
         DL_APPEND(tc->ready, q);
     }
     if (q->n == q->cap) {
@@ -1288,7 +1344,93 @@ static bool origin_is_dev(MPIDI_OFI_tc_t * tc, void *ptr)
     return tc->dev_cache_is_dev;
 }
 
+/* a mirror get (MPIDI_OFI_mirror_ok): straight out if can_send_mir allows and nothing is queued
+ * for the target, else held */
+static int tc_get_mirror(MPIDI_OFI_tc_t * tc, tc_queue_t * q, bool queued, void *origin_addr,
+                         MPI_Aint origin_count, MPI_Datatype origin_datatype, int target,
+                         MPI_Aint target_disp, MPI_Aint target_count,
+                         MPI_Datatype target_datatype, MPIDI_av_entry_t * av,
+                         MPIDI_winattr_t winattr, double now)
+{
+    int mpi_errno = MPI_SUCCESS;
+    MPI_Aint len;
+    MPIDI_Datatype_check_size(target_datatype, target_count, len);
+    tc->st.mir_gets++;
+
+    if (queued && !q->mirror) {
+        /* a queue holds one kind: release the old kind first */
+        mpi_errno = dispatch(tc, target);
+        MPIR_ERR_CHECK(mpi_errno);
+        queued = false;
+    }
+    if (!tc->control || (!queued && can_send_mir(tc, target, now))) {
+        if (tc->control) {
+            tc->st.straight++;
+            tc->st.mir_straight++;
+        }
+        mpi_errno = issue_now(tc, origin_addr, origin_count, origin_datatype, target, target_disp,
+                              target_count, target_datatype, av, winattr, NULL, len, now, true);
+        MPIR_ERR_CHECK(mpi_errno);
+        goto fn_exit;
+    }
+
+    tc_entry_t e;
+    e.origin_addr = origin_addr;
+    e.origin_count = origin_count;
+    e.origin_datatype = origin_datatype;
+    e.target_disp = target_disp;
+    e.target_count = target_count;
+    e.target_datatype = target_datatype;
+    e.origin_ptr = NULL;        /* used only by AM batches */
+    e.target_lb = 0;
+    e.len = len;
+    e.ureq = NULL;
+    e.t_held = now;
+    mpi_errno = append_entry(tc, target, av, false, false, true, &e);
+    MPIR_ERR_CHECK(mpi_errno);
+    tc->st.held++;
+    tc->st.mir_held++;
+
+    mpi_errno = dispatch(tc, -1);
+    MPIR_ERR_CHECK(mpi_errno);
+    if (tc->ready) {
+        mpi_errno = tc_register(tc);
+        MPIR_ERR_CHECK(mpi_errno);
+    }
+  fn_exit:
+    return mpi_errno;
+  fn_fail:
+    goto fn_exit;
+}
+
 /* -- interface -- */
+
+double MPIDI_OFI_tc_now(void)
+{
+    return tc_now_us();
+}
+
+/* A mirror get issued at t_issue (MPIDI_OFI_tc_now) completed. Called from the mirror get's
+ * completion, in progress under the window's vci lock. */
+void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int target, double t_issue)
+{
+    MPIDI_OFI_tc_t *tc = MPIDI_OFI_WIN(win).tc;
+    if (!tc)
+        return;
+    double now = tc_now_us();
+    tc->out_mir[target]--;
+    tc->mir_inflight--;
+    tc->mir_t_done = now;
+    if (t_issue > 0) {
+        double lat = now - t_issue;
+        tc->mir_lat = lat;
+        tc->mir_lat_t = now;
+        if (tc->mir_base == 0 || lat < tc->mir_base)
+            tc->mir_base = lat;
+        tc->st.mir_lat_sum += lat;
+        tc->st.mir_done++;
+    }
+}
 
 int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype origin_datatype,
                      int target_rank, MPI_Aint target_disp, MPI_Aint target_count,
@@ -1319,6 +1461,16 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
     tc_queue_t *q = tc->q[target_rank];
     bool queued = q && q->head < q->n;
 
+    if (MPIDI_OFI_WIN(win).mirrors &&
+        MPIDI_OFI_mirror_ok(origin_addr, origin_count, origin_datatype, target_rank,
+                            target_count, target_datatype, win, winattr, request)) {
+        mpi_errno = tc_get_mirror(tc, q, queued, origin_addr, origin_count, origin_datatype,
+                                  target_rank, target_disp, target_count, target_datatype, av,
+                                  winattr, now);
+        MPIR_ERR_CHECK(mpi_errno);
+        goto fn_exit_unlock;
+    }
+
     /* fast path: observe only, or nothing queued for the target and the last backlog
      * measurements are under both budgets */
     if (!tc->control || (!queued && tc->est.clear && est_growth(tc, now) < tc->est.slack &&
@@ -1329,7 +1481,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
             tc->st.straight++;
         mpi_errno = issue_now(tc, origin_addr, origin_count, origin_datatype, target_rank,
                               target_disp, target_count, target_datatype, av, winattr, request,
-                              len, now);
+                              len, now, false);
         MPIR_ERR_CHECK(mpi_errno);
         goto fn_exit_unlock;
     }
@@ -1360,7 +1512,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
             tc->st.straight++;
         mpi_errno = issue_now(tc, origin_addr, origin_count, origin_datatype, target_rank,
                               target_disp, target_count, target_datatype, av, winattr, request,
-                              target_bytes, now);
+                              target_bytes, now, false);
         MPIR_ERR_CHECK(mpi_errno);
         goto fn_exit_unlock;
     }
@@ -1371,7 +1523,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
     bool native = MPIDI_OFI_ENABLE_RMA && (winattr & MPIDI_WINATTR_NM_REACHABLE) &&
         (!is_dev || MPIDI_OFI_ENABLE_HMEM);
 
-    if (queued && (q->is_dev != is_dev || q->native != native)) {
+    if (queued && (q->is_dev != is_dev || q->native != native || q->mirror)) {
         /* a queue holds one kind: release the old kind first */
         mpi_errno = dispatch(tc, target_rank);
         MPIR_ERR_CHECK(mpi_errno);
@@ -1383,7 +1535,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
         tc->st.straight++;
         mpi_errno = issue_now(tc, origin_addr, origin_count, origin_datatype, target_rank,
                               target_disp, target_count, target_datatype, av, winattr, request,
-                              target_bytes, now);
+                              target_bytes, now, false);
         MPIR_ERR_CHECK(mpi_errno);
         goto fn_exit_unlock;
     }
@@ -1405,7 +1557,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
         MPIR_ERR_CHKANDSTMT(e.ureq == NULL, mpi_errno, MPIX_ERR_NOREQ, goto fn_fail, "**nomemreq");
         *request = e.ureq;
     }
-    mpi_errno = append_entry(tc, target_rank, av, is_dev, native, &e);
+    mpi_errno = append_entry(tc, target_rank, av, is_dev, native, false, &e);
     MPIR_ERR_CHECK(mpi_errno);
     tc->st.held++;
 
@@ -1471,7 +1623,7 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
     {
         tc_queue_t *q, *tmp;
         DL_FOREACH_SAFE(tc->ready, q, tmp) {
-            if (!q->native && (target < 0 || q->target == target)) {
+            if (!q->native && !q->mirror && (target < 0 || q->target == target)) {
                 mpi_errno = dispatch(tc, q->target);
                 MPIR_ERR_CHECK(mpi_errno);
             }
@@ -1529,14 +1681,18 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
                 "TC_STATS rank %d target_max %d budget_us %.1f/%.1f gets %lu straight %lu held %lu "
                 "cold_sends %lu am_batches %lu batch_pieces %lu singles %lu held_us_mean %.1f "
                 "queue_max %d sync_waits %lu sync_bursts %lu cntr_reads %lu probes %lu "
-                "batch_sizes_log2 %s\n", win->comm_ptr->rank, tc->target_max, tc->budget_nat,
+                "batch_sizes_log2 %s mir_gets %lu mir_straight %lu mir_held %lu "
+                "mir_inflight_max %d mir_lat_mean %.1f mir_lat_base %.1f\n", win->comm_ptr->rank, tc->target_max, tc->budget_nat,
                 tc->budget_am, (unsigned long) tc->st.gets, (unsigned long) tc->st.straight,
                 (unsigned long) tc->st.held, (unsigned long) tc->st.cold_sends,
                 (unsigned long) tc->st.batches_am, (unsigned long) tc->st.batch_pieces,
                 (unsigned long) tc->st.singles, tc->st.held ? tc->st.held_us / tc->st.held : 0.0,
                 tc->st.queue_max, (unsigned long) tc->st.sync_waits,
                 (unsigned long) tc->st.sync_bursts, (unsigned long) tc->est.n_reads,
-                (unsigned long) tc->est.n_probes_done, sizes);
+                (unsigned long) tc->est.n_probes_done, sizes, (unsigned long) tc->st.mir_gets,
+                (unsigned long) tc->st.mir_straight, (unsigned long) tc->st.mir_held,
+                tc->st.mir_inflight_max,
+                tc->st.mir_done ? tc->st.mir_lat_sum / tc->st.mir_done : 0.0, tc->mir_base);
         fflush(stdout);
     }
 
@@ -1589,6 +1745,7 @@ int MPIDI_OFI_tc_free(MPIR_Win * win)
     MPL_free(tc->q);
     MPL_free(tc->out_nat);
     MPL_free(tc->out_am);
+    MPL_free(tc->out_mir);
     MPL_free(tc->cold_used);
     MPL_free(tc);
     MPIDI_OFI_WIN(win).tc = NULL;

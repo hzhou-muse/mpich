@@ -639,8 +639,10 @@ MPL_STATIC_INLINE_PREFIX uintptr_t MPIDIG_win_base_at_target(const MPIR_Win * wi
     return ret;
 }
 
-MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_incr(MPIR_Win * win, int target_rank,
-                                                        MPIR_cc_t ** local_cmpl_cnts_ptr)
+/* Count an op for fence/flush completion, without counting it as an MPIDIG AM op (for netmod
+ * ops such as the ofi mirror get, see MPIDIG_win_cmpl_cnts_decr) */
+MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_incr_noam(MPIR_Win * win, int target_rank,
+                                                             MPIR_cc_t ** local_cmpl_cnts_ptr)
 {
     /* Increase per-window counters for fence, and per-target counters for
      * all other synchronization. */
@@ -669,11 +671,17 @@ MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_incr(MPIR_Win * win, int targ
             }
             break;
     }
+}
+
+MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_incr(MPIR_Win * win, int target_rank,
+                                                        MPIR_cc_t ** local_cmpl_cnts_ptr)
+{
+    MPIDIG_win_cmpl_cnts_incr_noam(win, target_rank, local_cmpl_cnts_ptr);
     if (!MPIDI_rank_is_local(target_rank, win->comm_ptr))
         MPIR_cc_inc(&MPIDIG_WIN(win, am_inflight_cnts));
 }
 
-/* Use this if local_cmpl_cnts_ptr is NULL in MPIDIG_win_cmpl_cnts_incr */
+/* Completes an op counted with MPIDIG_win_cmpl_cnts_incr_noam */
 MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_decr(MPIR_Win * win, int target_rank)
 {
     switch (MPIDIG_WIN(win, sync).access_epoch_type) {
@@ -691,10 +699,6 @@ MPL_STATIC_INLINE_PREFIX void MPIDIG_win_cmpl_cnts_decr(MPIR_Win * win, int targ
             MPIR_cc_dec(&MPIDIG_WIN(win, local_cmpl_cnts));
             MPIR_cc_dec(&MPIDIG_WIN(win, remote_cmpl_cnts));
             break;
-    }
-    if (!MPIDI_rank_is_local(target_rank, win->comm_ptr)) {
-        MPIR_cc_dec(&MPIDIG_WIN(win, am_inflight_cnts));
-        MPIR_cc_inc(&MPIDIG_WIN(win, am_done_total));
     }
 }
 

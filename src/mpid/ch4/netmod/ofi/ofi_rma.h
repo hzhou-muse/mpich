@@ -534,6 +534,35 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_do_get(void *origin_addr,
     goto fn_exit;
 }
 
+/* Whether a get goes through the target's window mirror (MPIDI_OFI_mirror_get): it would take
+ * the AM fallback, is not an rget, the target has a mirror and is not this process, both sides
+ * are contiguous and the size is at least the AM eager limit. Traffic control uses the same test
+ * to classify the get. */
+MPL_STATIC_INLINE_PREFIX bool MPIDI_OFI_mirror_ok(void *origin_addr, MPI_Aint origin_count,
+                                                  MPI_Datatype origin_datatype, int target_rank,
+                                                  MPI_Aint target_count,
+                                                  MPI_Datatype target_datatype, MPIR_Win * win,
+                                                  MPIDI_winattr_t winattr,
+                                                  MPIR_Request ** request)
+{
+    if (request || !MPIDI_OFI_WIN(win).mirrors || !MPIDI_OFI_WIN(win).mirrors[target_rank].base ||
+        target_rank == win->comm_ptr->rank) {
+        return false;
+    }
+    if (MPIDI_OFI_ENABLE_RMA && (winattr & MPIDI_WINATTR_NM_REACHABLE) &&
+        MPIDI_OFI_gpu_rma_enabled(origin_addr)) {
+        return false;   /* goes native */
+    }
+    int origin_contig, target_contig;
+    MPI_Aint origin_sz, target_sz, origin_lb, target_lb;
+    MPIDI_Datatype_check_contig_size_lb(origin_datatype, origin_count, origin_contig,
+                                        origin_sz, origin_lb);
+    MPIDI_Datatype_check_contig_size_lb(target_datatype, target_count, target_contig,
+                                        target_sz, target_lb);
+    return origin_contig && target_contig && origin_sz == target_sz &&
+        target_sz >= MPIDI_NM_am_eager_limit();
+}
+
 /* Issue a get (request == NULL) or an rget now, native or via AM, without traffic control */
 MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
                                                   MPI_Aint origin_count,
@@ -555,24 +584,14 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
         goto fn_exit;
     }
 
-    if (!request && MPIDI_OFI_WIN(win).mirrors && MPIDI_OFI_WIN(win).mirrors[target_rank].base &&
-        target_rank != win->comm_ptr->rank) {
-        /* large contig gets to a target with a host mirror: RDMA read from the mirror instead
-         * of a per-op registered pack buffer, see MPIDI_OFI_mirror_get */
-        int origin_contig, target_contig;
-        MPI_Aint origin_sz, target_sz, origin_lb, target_lb;
-        MPIDI_Datatype_check_contig_size_lb(origin_datatype, origin_count, origin_contig,
-                                            origin_sz, origin_lb);
-        MPIDI_Datatype_check_contig_size_lb(target_datatype, target_count, target_contig,
-                                            target_sz, target_lb);
-        if (origin_contig && target_contig && origin_sz == target_sz &&
-            target_sz >= MPIDI_NM_am_eager_limit()) {
-            MPIDIG_RMA_OP_CHECK_SYNC(target_rank, win);
-            mpi_errno = MPIDI_OFI_mirror_get(origin_addr, origin_count, origin_datatype,
-                                             target_rank, target_disp, target_count,
-                                             target_datatype, win);
-            goto fn_exit;
-        }
+    if (MPIDI_OFI_mirror_ok(origin_addr, origin_count, origin_datatype, target_rank,
+                            target_count, target_datatype, win, winattr, request)) {
+        /* RDMA read from the target's host mirror instead of a per-op registered pack buffer */
+        MPIDIG_RMA_OP_CHECK_SYNC(target_rank, win);
+        mpi_errno = MPIDI_OFI_mirror_get(origin_addr, origin_count, origin_datatype,
+                                         target_rank, target_disp, target_count,
+                                         target_datatype, win);
+        goto fn_exit;
     }
 
     MPIDI_OFI_register_am_bufs();
