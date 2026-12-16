@@ -521,6 +521,7 @@ struct mst {
     long tgt_pending, tgt_pending_max, org_pending, org_pending_max;
 };
 static struct mst mst;
+static long mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack;      /* TEST-ONLY watch */
 extern long MPIDI_OFI_async_q_len, MPIDI_OFI_async_q_max, MPIDI_OFI_async_polls;
 static double mst_now(void)
 {
@@ -539,8 +540,13 @@ static void mst_init(void)
     mst_copy_mode = !c ? 0 : !strcmp(c, "sync") ? 1 : !strcmp(c, "none") ? 2 : 0;
 }
 
+static MPIR_Win *mst_watch_win;
+static double mst_last_activity, mst_last_report;
+
 void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
 {
+    if (mst_watch_win == win)
+        mst_watch_win = NULL;
     mst_init();
     if (!mst_on)
         return;
@@ -563,8 +569,6 @@ void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
 
 /* TEST-ONLY hang watchdog, called from MPIDI_OFI_async_progress: if mirror gets are outstanding
  * (as origin or target) and none completed for 3 s, print the state every 3 s */
-static MPIR_Win *mst_watch_win;
-static double mst_last_activity, mst_last_report;
 void MPIDI_OFI_tc_watch_print(MPIR_Win * win, char *buf, int len);
 
 struct MPIDI_OFI_mirror_get {
@@ -602,6 +606,7 @@ static int mirror_get_send(struct MPIDI_OFI_mirror_get *origin_context)
     am_hdr.target_offset = origin_context->target_offset;
 
     MPIDI_OFI_WIN(win).mirror_infly++;
+    mw_sent++;
     mst_watch_win = win;
     mst_last_activity = mst_now();
     if (mst_on) {
@@ -720,6 +725,7 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     void *base_attr = &(MPIDI_OFI_WIN(win).base_attr);
 
     mst_init();
+    mw_tgt_recv++;
     double t_arrive = mst_on ? mst_now() : 0;
     if (mst_copy_mode != 0) {
         /* TEST-ONLY: blocking copy (or none), ack right away */
@@ -802,6 +808,7 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
                                       &am_hdr, sizeof(am_hdr), p->vci_target, p->vci_origin);
         MPIR_Assertp(rc == MPI_SUCCESS);
 
+        mw_tgt_ack++;
         mst.tgt_pending--;
         mst_last_activity = mst_now();
         if (mst_on) {
@@ -839,6 +846,7 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     int target_rank = origin_context->target_rank;
     MPI_Aint target_offset = origin_context->target_offset;
 
+    mw_acked++;
     if (mst_on) {
         origin_context->t_ack = mst_now();
         double d = origin_context->t_ack - origin_context->t_send;
@@ -890,6 +898,7 @@ static int rdmaread_completion(void *context)
     MPIDI_OFI_tc_mirror_done(win, origin_context->tc_slot);
     /* runs in progress under the am_vci lock: free the slot, send the next waiting get */
     MPIDI_OFI_WIN(win).mirror_infly--;
+    mw_done++;
     mst_last_activity = mst_now();
     struct MPIDI_OFI_mirror_get *next = MPIDI_OFI_WIN(win).mirror_pending_head;
     if (next) {
@@ -924,7 +933,14 @@ void MPIDI_OFI_mirror_watch(void)
     for (struct MPIDI_OFI_mirror_get * c = MPIDI_OFI_WIN(win).mirror_pending_head; c; c = c->next)
         pend++;
     if (MPIDI_OFI_WIN(win).mirror_infly == 0 && pend == 0 && mst.tgt_pending == 0) {
-        mst_last_activity = now;
+        /* idle: report the counters once after 10 s without mirror activity */
+        static int idle_reported;
+        if (!idle_reported && now - mst_last_activity > 10e6) {
+            idle_reported = 1;
+            printf("MIRROR_IDLE rank %d sent %ld acked %ld done %ld tgt_recv %ld tgt_ack %ld\n",
+                   win->comm_ptr->rank, mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack);
+            fflush(stdout);
+        }
         return;
     }
     if (now - mst_last_activity < 3e6 || now - mst_last_report < 3e6)
@@ -933,9 +949,11 @@ void MPIDI_OFI_mirror_watch(void)
     char tcbuf[512] = "";
     MPIDI_OFI_tc_watch_print(win, tcbuf, sizeof(tcbuf));
     printf("MIRROR_WATCH rank %d idle_s %.1f infly %d backstop_pending %ld tgt_pending %ld "
-           "local_cmpl %d remote_cmpl %d asyncq %ld %s\n", win->comm_ptr->rank,
+           "local_cmpl %d remote_cmpl %d asyncq %ld sent %ld acked %ld done %ld tgt_recv %ld "
+           "tgt_ack %ld %s\n", win->comm_ptr->rank,
            (now - mst_last_activity) * 1e-6, MPIDI_OFI_WIN(win).mirror_infly, pend,
            mst.tgt_pending, MPIR_cc_get(MPIDIG_WIN(win, local_cmpl_cnts)),
-           MPIR_cc_get(MPIDIG_WIN(win, remote_cmpl_cnts)), MPIDI_OFI_async_q_len, tcbuf);
+           MPIR_cc_get(MPIDIG_WIN(win, remote_cmpl_cnts)), MPIDI_OFI_async_q_len, mw_sent,
+           mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack, tcbuf);
     fflush(stdout);
 }

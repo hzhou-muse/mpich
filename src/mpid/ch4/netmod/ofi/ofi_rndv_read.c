@@ -225,6 +225,10 @@ static int rdmaread_poll(MPIDI_OFI_async_t * thing)
 
     p->u.recv.all_issued = true;
     ret = MPIX_ASYNC_DONE;
+    /* reads issued above can complete within this poll (fi_read retries run progress); their
+     * completion events saw all_issued false, so check here */
+    mpi_errno = check_recv_complete(rreq);
+    MPIR_Assertp(mpi_errno == MPI_SUCCESS);
 
   fn_exit:
     return ret;
