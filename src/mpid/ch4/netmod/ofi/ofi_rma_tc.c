@@ -430,6 +430,7 @@ typedef struct MPIDI_OFI_tc {
 #define TC_MIR_NWIN 8           /* T_drain samples kept for T_min */
 #define TC_MIR_K 2.0            /* allowed T_drain over T_min */
 #define TC_MIR_COLD 8           /* mirror gets in flight before the first rate sample */
+#define TC_MIR_WIN_OPS 16       /* completions per window at least (fewer gives noisy samples) */
 
 static int tc_poll(MPIDI_OFI_async_t * entry);
 static int est_init(struct MPIDI_OFI_tc *tc);
@@ -1515,10 +1516,13 @@ void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot)
     double lat = now - tc->mir_ring_t[slot];
     mir_account(tc, now);
     tc->mir_win_done++;
-    if (tc->mir_busy * 1e3 >= MPIR_CVAR_CH4_RMA_TC_EST_WINDOW_NS && tc->mir_win_done >= 4) {
-        /* close the window: rate and a T_drain sample */
-        tc->mir_rate = tc->mir_win_done / tc->mir_busy;
-        tc->mir_tsamp[tc->mir_nsamp++ % TC_MIR_NWIN] = (tc->mir_nint / tc->mir_busy) / tc->mir_rate;
+    if (tc->mir_busy * 1e3 >= MPIR_CVAR_CH4_RMA_TC_EST_WINDOW_NS &&
+        tc->mir_win_done >= TC_MIR_WIN_OPS) {
+        /* close the window: a T_drain sample from this window's rate, and the smoothed rate
+         * for the current N / R */
+        double r = tc->mir_win_done / tc->mir_busy;
+        tc->mir_tsamp[tc->mir_nsamp++ % TC_MIR_NWIN] = (tc->mir_nint / tc->mir_busy) / r;
+        est_rate(&tc->mir_rate, r);
         tc->mir_busy = tc->mir_nint = 0;
         tc->mir_win_done = 0;
     }
