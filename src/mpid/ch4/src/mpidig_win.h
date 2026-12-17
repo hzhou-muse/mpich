@@ -84,6 +84,10 @@ int MPIDIG_RMA_Init_sync_pvars(void);
 int MPIDIG_mpi_win_set_info(MPIR_Win * win, MPIR_Info * info);
 int MPIDIG_mpi_win_get_info(MPIR_Win * win, MPIR_Info ** info_p_p);
 int MPIDIG_mpi_win_free(MPIR_Win ** win_ptr);
+/* TEST-ONLY fence timing trace, env MPIR_FENCE_TRACE=<file prefix>, mpidig_win.c */
+enum { MPIDIG_FTR_ENTER, MPIDIG_FTR_BARRIER_IN, MPIDIG_FTR_BARRIER_OUT };
+void MPIDIG_ftr_fence(MPIR_Win * win, int stage);
+void MPIDIG_ftr_free(MPIR_Win * win);
 int MPIDIG_mpi_win_create(void *base, MPI_Aint length, int disp_unit, MPIR_Info * info,
                           MPIR_Comm * comm_ptr, MPIR_Win ** win_ptr);
 int MPIDIG_mpi_win_attach(MPIR_Win * win, void *base, MPI_Aint size);
@@ -486,6 +490,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDIG_mpi_win_fence(int massert, MPIR_Win * win)
     MPIR_FUNC_ENTER;
 
     MPIDIG_FENCE_EPOCH_CHECK(win, mpi_errno, goto fn_fail);
+    MPIDIG_ftr_fence(win, MPIDIG_FTR_ENTER);    /* TEST-ONLY */
 
     int vci = MPIDI_WIN(win, am_vci);
     MPID_THREAD_CS_ENTER(VCI, MPIDI_VCI_LOCK(vci));
@@ -522,7 +527,9 @@ MPL_STATIC_INLINE_PREFIX int MPIDIG_mpi_win_fence(int massert, MPIR_Win * win)
      * the VCI lock internally. */
     MPID_THREAD_CS_EXIT(VCI, MPIDI_VCI_LOCK(vci));
     need_unlock = 0;
+    MPIDIG_ftr_fence(win, MPIDIG_FTR_BARRIER_IN);       /* TEST-ONLY */
     mpi_errno = MPIR_Barrier_impl(win->comm_ptr);
+    MPIDIG_ftr_fence(win, MPIDIG_FTR_BARRIER_OUT);
 
   fn_exit:
     if (need_unlock) {
