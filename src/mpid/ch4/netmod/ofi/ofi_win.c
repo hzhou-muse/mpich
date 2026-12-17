@@ -38,6 +38,19 @@ cvars:
         Each one in flight holds a bounce buffer and progress work, so an unbounded number makes
         progress slow down with the number outstanding.
 
+    - name        : MPIR_CVAR_CH4_OFI_MIRROR_INORDER_MAX_SIZE
+      category    : CH4_OFI
+      type        : int
+      default     : 65536
+      class       : none
+      verbosity   : MPI_T_VERBOSITY_USER_BASIC
+      scope       : MPI_T_SCOPE_LOCAL
+      description : >-
+        Mirror gets (see MPIR_CVAR_OFI_ENABLE_WIN_MIRROR) smaller than this many bytes copy
+        from the window to the mirror on the in-order GPU engine, and the target polls them
+        from the oldest, stopping at the first one not done. Larger copies use any engine and
+        are polled each on its own. 0 sends every copy the second way.
+
 === END_MPI_T_CVAR_INFO_BLOCK ===
 */
 

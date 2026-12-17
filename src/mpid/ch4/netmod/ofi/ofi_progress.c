@@ -54,16 +54,15 @@ int MPIDI_OFI_async_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), voi
     goto fn_exit;
 }
 
-/* GPU copies of one direction, see copy_q in ofi_types.h. MPL_gpu_imemcpy makes each copy wait
- * on the previous one in its direction, so they complete in order: polling from the head and
- * stopping at the first copy not done costs time in proportion to the copies completed, not to
- * the copies pending. A poll_fn must only test its copy and finish up (it may send or add new
- * async things), so that the head always completes on its own. */
-enum { COPY_Q_D2H = 0, COPY_Q_H2D = 1 };
-
-static int copy_q_poll(int vci, int dir)
+/* GPU copies on the in-order engine, see inorder_q in ofi_types.h. Copies issued with
+ * MPL_GPU_ENGINE_TYPE_IN_ORDER complete in the order they were submitted, so polling from the head
+ * and stopping at the first copy not done costs one unfinished query per pass (~1 us each with
+ * ZE), not one per pending copy. A poll_fn must only test its copy and finish up (it may send or
+ * add new async things), so that the head always completes on its own. */
+static int inorder_q_poll(MPIDI_OFI_async_t * thing)
 {
-    MPIDI_OFI_async_t **q = &MPIDI_OFI_global.per_vci[vci].copy_q[dir];
+    int vci = (int) (intptr_t) MPIDI_OFI_async_get_state(thing);
+    MPIDI_OFI_async_t **q = &MPIDI_OFI_global.per_vci[vci].inorder_q;
     while (*q) {
         MPIDI_OFI_async_t *entry = *q;
         MPIDI_OFI_async_polls++;
@@ -74,21 +73,11 @@ static int copy_q_poll(int vci, int dir)
         MPL_free(entry);
     }
     /* empty: this entry leaves async_q; the next add puts it back */
-    MPIDI_OFI_global.per_vci[vci].copy_q_polled[dir] = false;
+    MPIDI_OFI_global.per_vci[vci].inorder_q_polled = false;
     return MPIX_ASYNC_DONE;
 }
 
-static int d2h_q_poll(MPIDI_OFI_async_t * thing)
-{
-    return copy_q_poll((int) (intptr_t) MPIDI_OFI_async_get_state(thing), COPY_Q_D2H);
-}
-
-static int h2d_q_poll(MPIDI_OFI_async_t * thing)
-{
-    return copy_q_poll((int) (intptr_t) MPIDI_OFI_async_get_state(thing), COPY_Q_H2D);
-}
-
-static int copy_q_add(int vci, int dir, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state)
+int MPIDI_OFI_async_inorder_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state)
 {
     int mpi_errno = MPI_SUCCESS;
 
@@ -96,12 +85,11 @@ static int copy_q_add(int vci, int dir, int (*poll_fn) (MPIDI_OFI_async_t * entr
     MPIR_ERR_CHKANDJUMP(!entry, mpi_errno, MPI_ERR_OTHER, "**nomem");
     entry->poll_fn = poll_fn;
     entry->state = state;
-    DL_APPEND(MPIDI_OFI_global.per_vci[vci].copy_q[dir], entry);
-    if (!MPIDI_OFI_global.per_vci[vci].copy_q_polled[dir]) {
+    DL_APPEND(MPIDI_OFI_global.per_vci[vci].inorder_q, entry);
+    if (!MPIDI_OFI_global.per_vci[vci].inorder_q_polled) {
         /* first copy: start polling the queue */
-        MPIDI_OFI_global.per_vci[vci].copy_q_polled[dir] = true;
-        mpi_errno = MPIDI_OFI_async_add(vci, dir == COPY_Q_D2H ? d2h_q_poll : h2d_q_poll,
-                                        (void *) (intptr_t) vci);
+        MPIDI_OFI_global.per_vci[vci].inorder_q_polled = true;
+        mpi_errno = MPIDI_OFI_async_add(vci, inorder_q_poll, (void *) (intptr_t) vci);
         MPIR_ERR_CHECK(mpi_errno);
     }
 
@@ -109,16 +97,6 @@ static int copy_q_add(int vci, int dir, int (*poll_fn) (MPIDI_OFI_async_t * entr
     return mpi_errno;
   fn_fail:
     goto fn_exit;
-}
-
-int MPIDI_OFI_async_D2H_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state)
-{
-    return copy_q_add(vci, COPY_Q_D2H, poll_fn, state);
-}
-
-int MPIDI_OFI_async_H2D_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state)
-{
-    return copy_q_add(vci, COPY_Q_H2D, poll_fn, state);
 }
 
 /* Poll entries once each from the head of the queue, at most MPIR_CVAR_CH4_OFI_ASYNC_POLL_MAX of

@@ -822,9 +822,17 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
         goto fn_exit;
     }
 
-    /* async localcopy */
+    /* async localcopy. Medium copies go on the in-order engine and its head-polled queue: a hot
+     * target has many of them pending, and polling each one costs ~1 us while unfinished. Large
+     * copies take their own entry on another engine, so they don't wait behind each other or
+     * hold up the in-order queue. */
     MPIR_gpu_req async_req;
     int engine_type = MPIDI_OFI_gpu_get_send_engine_type();
+    bool inorder = (engine_type != MPL_GPU_ENGINE_TYPE_LAST &&
+                    msg_hdr->data_sz < MPIR_CVAR_CH4_OFI_MIRROR_INORDER_MAX_SIZE);
+    if (inorder) {
+        engine_type = MPL_GPU_ENGINE_TYPE_IN_ORDER;
+    }
     mpi_errno = MPIR_Ilocalcopy_gpu(base_buf, msg_hdr->data_sz, MPIR_BYTE_INTERNAL,
                                     msg_hdr->target_offset, base_attr,
                                     mirror_buf, msg_hdr->data_sz, MPIR_BYTE_INTERNAL,
@@ -846,7 +854,11 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     mst_watch_win = win;
 
     /* AM handlers run under the lock of the target vci */
-    mpi_errno = MPIDI_OFI_async_D2H_add(p->vci_target, target_mirror_copy_poll, p);
+    if (inorder) {
+        mpi_errno = MPIDI_OFI_async_inorder_add(p->vci_target, target_mirror_copy_poll, p);
+    } else {
+        mpi_errno = MPIDI_OFI_async_add(p->vci_target, target_mirror_copy_poll, p);
+    }
     MPIR_ERR_CHECK(mpi_errno);
 
   fn_exit:

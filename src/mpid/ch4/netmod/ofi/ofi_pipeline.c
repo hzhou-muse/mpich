@@ -450,8 +450,8 @@ static void add_recv_copy(MPIR_Request * rreq, MPIR_gpu_req * areq,
     p->chunk_buf = chunk_buf;
     p->chunk_sz = chunk_sz;
 
-    int mpi_errno = MPIDI_OFI_async_H2D_add(MPIDI_OFI_AMREQ_PIPELINE(rreq).vci_local,
-                                            recv_copy_poll, p);
+    int mpi_errno = MPIDI_OFI_async_add(MPIDI_OFI_AMREQ_PIPELINE(rreq).vci_local,
+                                        recv_copy_poll, p);
     MPIR_Assertp(mpi_errno == MPI_SUCCESS);
 }
 

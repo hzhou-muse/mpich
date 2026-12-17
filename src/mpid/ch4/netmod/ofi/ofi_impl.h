@@ -361,8 +361,11 @@ int MPIDI_OFI_control_dispatch(void *buf);
  * Add an entry only while holding that vci lock, e.g. from a cq event or from another poll_fn.
  * poll_fn returns MPIX_ASYNC_DONE, after which the entry is freed, or MPIX_ASYNC_NOPROGRESS. */
 int MPIDI_OFI_async_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state);
-int MPIDI_OFI_async_D2H_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state);
-int MPIDI_OFI_async_H2D_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry), void *state);
+/* Like MPIDI_OFI_async_add, for a GPU copy issued with MPL_GPU_ENGINE_TYPE_IN_ORDER whose
+ * poll_fn only tests that copy and then finishes up. The vci polls these from the oldest and
+ * stops at the first one not done. */
+int MPIDI_OFI_async_inorder_add(int vci, int (*poll_fn) (MPIDI_OFI_async_t * entry),
+                                void *state);
 
 /* RMA get traffic control, ofi_rma_tc.c */
 int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype origin_datatype,
