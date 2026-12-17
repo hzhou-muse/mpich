@@ -2073,7 +2073,10 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
     ZE_ERR_CHECK(ret);
     assert(cmdl);
     device_state = device_states + dev;
-    if (dir != MPL_GPU_COPY_DIRECTION_NONE) {
+    static int no_chain = -1;   /* TEST-ONLY: MPL_ZE_NO_CHAIN=1 drops the same-direction wait */
+    if (no_chain < 0)
+        no_chain = getenv("MPL_ZE_NO_CHAIN") != NULL;
+    if (dir != MPL_GPU_COPY_DIRECTION_NONE && !no_chain) {
         if (device_state->prev_event[dir]) {
             nevent = 1;
             pre_event = device_state->prev_event[dir];

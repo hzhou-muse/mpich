@@ -522,6 +522,39 @@ struct mst {
 };
 static struct mst mst;
 static long mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack;      /* TEST-ONLY watch */
+static double mst_now(void);
+/* TEST-ONLY async pass stats while target copies are pending */
+static long ps_passes, ps_with_done, ps_done, ps_done_max, ps_pass_done;
+static double ps_gap_sum, ps_gap_max, ps_t_last;
+extern long MPIR_T_blocking_copy_n;
+extern double MPIR_T_blocking_copy_us;
+void MPIDI_OFI_mirror_pass_begin(void)
+{
+    ps_pass_done = 0;
+}
+
+void MPIDI_OFI_mirror_pass_end(void)
+{
+    if (mst.tgt_pending == 0 && ps_pass_done == 0) {
+        ps_t_last = 0;
+        return;
+    }
+    double now = mst_now();
+    if (ps_t_last > 0) {
+        double gap = now - ps_t_last;
+        ps_gap_sum += gap;
+        if (gap > ps_gap_max)
+            ps_gap_max = gap;
+        ps_passes++;
+    }
+    ps_t_last = now;
+    if (ps_pass_done) {
+        ps_with_done++;
+        ps_done += ps_pass_done;
+        if (ps_pass_done > ps_done_max)
+            ps_done_max = ps_pass_done;
+    }
+}
 static int *mw_a_sent, *mw_a_acked, *mw_a_recv, *mw_a_acksent, mw_n;   /* per peer */
 static void mw_arr(MPIR_Win * win)
 {
@@ -577,13 +610,19 @@ void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
         return;
     printf("MIRROR_STATS rank %d copy %d n_req %ld tgt_us_mean %.1f tgt_us_max %.1f "
            "n_get %ld ack_us_mean %.1f ack_us_max %.1f read_us_mean %.1f read_us_max %.1f "
-           "tgt_pend_max %ld org_pend_max %ld asyncq_max %ld polls %ld\n",
+           "tgt_pend_max %ld org_pend_max %ld asyncq_max %ld polls %ld pass_n %ld pass_gap_us %.1f "
+           "pass_gap_max_us %.0f done_per_pass %.2f done_pass_max %ld bcopy_n %ld bcopy_us_mean %.1f "
+           "bcopy_s %.2f\n",
            win->comm_ptr->rank, mst_copy_mode, mst.n_req,
            mst.n_req ? mst.t_target_sum / mst.n_req : 0, mst.t_target_max, mst.n_get,
            mst.n_get ? mst.t_ack_sum / mst.n_get : 0, mst.t_ack_max,
            mst.n_get ? mst.t_read_sum / mst.n_get : 0, mst.t_read_max,
            mst.tgt_pending_max, mst.org_pending_max, MPIDI_OFI_async_q_max,
-           MPIDI_OFI_async_polls);
+           MPIDI_OFI_async_polls, ps_passes, ps_passes ? ps_gap_sum / ps_passes : 0.0, ps_gap_max,
+           ps_with_done ? (double) ps_done / ps_with_done : 0.0, ps_done_max,
+           MPIR_T_blocking_copy_n,
+           MPIR_T_blocking_copy_n ? MPIR_T_blocking_copy_us / MPIR_T_blocking_copy_n : 0.0,
+           MPIR_T_blocking_copy_us * 1e-6);
     fflush(stdout);
     memset(&mst, 0, sizeof(mst));
     MPIDI_OFI_async_q_max = 0;
@@ -838,6 +877,7 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
         MPIR_Assertp(rc == MPI_SUCCESS);
 
         mw_tgt_ack++;
+        ps_pass_done++;
         mw_a_acksent[p->origin_rank]++;
         mst.tgt_pending--;
         mst_last_activity = mst_now();

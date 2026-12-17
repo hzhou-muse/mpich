@@ -72,6 +72,7 @@ cvars:
 */
 
 #include "mpiimpl.h"
+#include <time.h>
 
 #define COPY_BUFFER_SZ 16384
 
@@ -305,6 +306,9 @@ static int get_copy_dev_id(MPL_pointer_attr_t * send_attr, MPL_pointer_attr_t * 
 }
 #endif
 
+long MPIR_T_blocking_copy_n;     /* TEST-ONLY */
+double MPIR_T_blocking_copy_us;  /* TEST-ONLY */
+
 static int do_localcopy_gpu(const void *sendbuf, MPI_Aint sendcount, MPI_Datatype sendtype,
                             MPI_Aint sendoffset, MPL_pointer_attr_t * send_attr, void *recvbuf,
                             MPI_Aint recvcount, MPI_Datatype recvtype, MPI_Aint recvoffset,
@@ -407,6 +411,8 @@ static int do_localcopy_gpu(const void *sendbuf, MPI_Aint sendcount, MPI_Datatyp
         MPID_THREAD_CS_ENTER(VCI, MPIR_THREAD_VCI_GPU_MUTEX);
         if (gpu_req == NULL) {
             MPL_gpu_request req;
+            struct timespec bc_t0, bc_t1;       /* TEST-ONLY blocking copy timing */
+            clock_gettime(CLOCK_MONOTONIC, &bc_t0);
             mpl_errno = MPL_gpu_imemcpy(recv_ptr, send_ptr, copy_sz, dev_id, dir, enginetype,
                                         &req, commit);
             MPIR_ERR_CHKANDJUMP(mpl_errno != MPL_SUCCESS, mpi_errno, MPI_ERR_OTHER,
@@ -417,6 +423,10 @@ static int do_localcopy_gpu(const void *sendbuf, MPI_Aint sendcount, MPI_Datatyp
                 MPIR_ERR_CHKANDJUMP(mpl_errno != MPL_SUCCESS, mpi_errno, MPI_ERR_OTHER,
                                     "**mpl_gpu_test");
             }
+            clock_gettime(CLOCK_MONOTONIC, &bc_t1);
+            MPIR_T_blocking_copy_n++;
+            MPIR_T_blocking_copy_us += (bc_t1.tv_sec - bc_t0.tv_sec) * 1e6 +
+                (bc_t1.tv_nsec - bc_t0.tv_nsec) * 1e-3;
         } else {
             mpl_errno = MPL_gpu_imemcpy(recv_ptr, send_ptr, copy_sz, dev_id, dir, enginetype,
                                         &gpu_req->u.gpu_req, commit);

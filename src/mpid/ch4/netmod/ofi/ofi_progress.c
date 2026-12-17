@@ -64,6 +64,9 @@ int MPIDI_OFI_async_progress(int vci, int *made_progress)
     }
     MPIDI_OFI_global.per_vci[vci].async_polling = true;
 
+    void MPIDI_OFI_mirror_pass_begin(void);     /* TEST-ONLY */
+    void MPIDI_OFI_mirror_pass_end(void);
+    MPIDI_OFI_mirror_pass_begin();
     MPIDI_OFI_async_t **q = &MPIDI_OFI_global.per_vci[vci].async_q;
     int max = MPIR_CVAR_CH4_OFI_ASYNC_POLL_MAX;
     int n = 0;
@@ -81,6 +84,7 @@ int MPIDI_OFI_async_progress(int vci, int *made_progress)
         entry = next;
     }
 
+    MPIDI_OFI_mirror_pass_end();
     MPIDI_OFI_global.per_vci[vci].async_polling = false;
     return MPI_SUCCESS;
 }
