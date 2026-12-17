@@ -209,7 +209,9 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_NM_mpi_win_fence(int massert, MPIR_Win * win)
     int mpi_errno = MPI_SUCCESS;
     MPIR_FUNC_ENTER;
 
+    MPIDI_OFI_mtr_fence(0);     /* TEST-ONLY */
     mpi_errno = MPIDIG_mpi_win_fence(massert, win);
+    MPIDI_OFI_mtr_fence(1);
 
     MPIR_FUNC_EXIT;
     return mpi_errno;

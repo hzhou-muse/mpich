@@ -1578,6 +1578,7 @@ int MPIDI_OFI_tc_get(void *origin_addr, MPI_Aint origin_count, MPI_Datatype orig
     MPIDI_OFI_tc_t *tc;
 
     MPIR_FUNC_ENTER;
+    MPIDI_OFI_MTR_CNT(MTR_C_GETCALL);
 
     int vci = MPIDI_WIN(win, am_vci);
     MPID_THREAD_CS_ENTER(VCI, MPIDI_VCI_LOCK(vci));
@@ -1765,6 +1766,7 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
     }
     if (!tc || !sync_pending(tc, target))
         return MPI_SUCCESS;
+    MPIDI_OFI_MTR_EV(MTR_E_FLUSH_IN, 0, 0);
     double t0 = tc_now_us();
     mpi_errno = dispatch(tc, -1);
     MPIR_ERR_CHECK(mpi_errno);
@@ -1790,6 +1792,7 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
         }
         if (tc_now_us() - t0 > 1e5) {
             tc->st.sync_bursts++;
+            MPIDI_OFI_MTR_EV(MTR_E_BURST, (double) tc->st.held, 0);
             mpi_errno = dispatch(tc, target < 0 ? -2 : target);
             MPIR_ERR_CHECK(mpi_errno);
             break;
@@ -1804,6 +1807,7 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
         MPIR_ERR_CHECK(mpi_errno);
     }
   fn_exit:
+    MPIDI_OFI_MTR_EV(MTR_E_FLUSH_OUT, 0, 0);
     return mpi_errno;
   fn_fail:
     goto fn_exit;

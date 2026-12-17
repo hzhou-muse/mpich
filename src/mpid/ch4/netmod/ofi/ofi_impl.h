@@ -377,6 +377,23 @@ int MPIDI_OFI_tc_mirror_issue(MPIR_Win * win, int target);
 void MPIDI_OFI_tc_mirror_done(MPIR_Win * win, int slot);
 int MPIDI_OFI_tc_free(MPIR_Win * win);
 int MPIDI_OFI_async_progress(int vci, int *made_progress);
+
+/* TEST-ONLY timestamped trace (env MPIR_MIRROR_TRACE=<dir>), ofi_rma.c */
+enum {
+    MTR_C_GETCALL, MTR_C_MSEND, MTR_C_ACKRECV, MTR_C_READDONE,  /* origin */
+    MTR_C_ARRIVE, MTR_C_ACKSENT,        /* target */
+    MTR_C_PROG, MTR_C_PASS, MTR_C_PASS_PEND,    /* progress */
+    MTR_C_NUM
+};
+enum { MTR_E_FENCE_IN, MTR_E_FENCE_OUT, MTR_E_FLUSH_IN, MTR_E_FLUSH_OUT, MTR_E_BURST, MTR_E_GAP,
+    MTR_E_WIN_CREATE, MTR_E_WIN_FREE
+};
+extern int MPIDI_OFI_mtr_on;
+void MPIDI_OFI_mtr_cnt_slow(int c);
+void MPIDI_OFI_mtr_event(int type, double a, double b);
+void MPIDI_OFI_mtr_fence(int is_exit);
+#define MPIDI_OFI_MTR_CNT(c) do { if (unlikely(MPIDI_OFI_mtr_on)) MPIDI_OFI_mtr_cnt_slow(c); } while (0)
+#define MPIDI_OFI_MTR_EV(t, a, b) do { if (unlikely(MPIDI_OFI_mtr_on)) MPIDI_OFI_mtr_event(t, a, b); } while (0)
 #define MPIDI_OFI_async_get_state(entry) ((entry)->state)
 
 void MPIDI_OFI_index_datatypes(struct fid_ep *ep);

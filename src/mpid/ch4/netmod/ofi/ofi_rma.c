@@ -521,6 +521,148 @@ struct mst {
     long tgt_pending, tgt_pending_max, org_pending, org_pending_max;
 };
 static struct mst mst;
+
+/* TEST-ONLY timestamped trace. Env MPIR_MIRROR_TRACE=<dir>: each process writes
+ * <dir>/trace.<world rank> when its first mirror window is freed. Times are us since the exit of
+ * the first fence on a mirror window (a collective point, so ranks line up to within the fence
+ * skew); "abs0" gives that point in CLOCK_REALTIME us.
+ *   bins: 10 ms; per bin the counters MTR_C_* and the max of pending target copies (tgt_pend) and
+ *         of mirror gets in flight at the origin (org_infly)
+ *   events: fence/flush enter and exit, TC sync bursts (a = cumulative held gets), async-pass gaps
+ *           longer than 1 ms with target copies pending on both sides (a = gap us, b = pending)
+ */
+#define MTR_BIN_US 10000.0
+#define MTR_NBINS 30000
+#define MTR_NEV 200000
+int MPIDI_OFI_mtr_on;
+static int mtr_init_done, mtr_dumped;
+static char mtr_dir[512];
+static double mtr_t0 = -1, mtr_abs0, mtr_tpre[16];
+static int mtr_npre, mtr_tpre_type[16];
+static uint32_t (*mtr_bins)[MTR_C_NUM + 2];
+static int mtr_maxbin = -1;
+static struct mtr_ev {
+    double t, a, b;
+    int type;
+} *mtr_ev;
+static int mtr_nev;
+static double mtr_pass_end_t;
+static long mtr_pass_end_pend;
+
+static double mtr_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static void mtr_init(void)
+{
+    if (mtr_init_done)
+        return;
+    mtr_init_done = 1;
+    const char *d = getenv("MPIR_MIRROR_TRACE");
+    if (!d)
+        return;
+    snprintf(mtr_dir, sizeof(mtr_dir), "%s", d);
+    mtr_bins = calloc(MTR_NBINS, sizeof(*mtr_bins));
+    mtr_ev = malloc(MTR_NEV * sizeof(*mtr_ev));
+    if (mtr_bins && mtr_ev)
+        MPIDI_OFI_mtr_on = 1;
+}
+
+static int mtr_bin(double now)
+{
+    if (mtr_t0 < 0)
+        return -1;
+    int b = (int) ((now - mtr_t0) / MTR_BIN_US);
+    if (b < 0 || b >= MTR_NBINS)
+        return -1;
+    if (b > mtr_maxbin)
+        mtr_maxbin = b;
+    return b;
+}
+
+void MPIDI_OFI_mtr_fence(int is_exit)
+{
+    mtr_init();
+    if (MPIDI_OFI_mtr_on)
+        MPIDI_OFI_mtr_event(is_exit ? MTR_E_FENCE_OUT : MTR_E_FENCE_IN, 0, 0);
+}
+
+void MPIDI_OFI_mtr_cnt_slow(int c)
+{
+    int b = mtr_bin(mtr_now());
+    if (b >= 0)
+        mtr_bins[b][c]++;
+}
+
+static void mtr_max(int slot, long v)
+{
+    int b = mtr_bin(mtr_now());
+    if (b >= 0 && v > (long) mtr_bins[b][MTR_C_NUM + slot])
+        mtr_bins[b][MTR_C_NUM + slot] = (uint32_t) v;
+}
+
+void MPIDI_OFI_mtr_event(int type, double a, double b)
+{
+    double now = mtr_now();
+    if (type == MTR_E_FENCE_OUT && mtr_t0 < 0) {
+        /* time origin: first fence exit */
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        mtr_t0 = now;
+        mtr_abs0 = rt.tv_sec * 1e6 + rt.tv_nsec * 1e-3;
+        for (int i = 0; i < mtr_npre && mtr_nev < MTR_NEV; i++) {
+            mtr_ev[mtr_nev].t = mtr_tpre[i] - mtr_t0;
+            mtr_ev[mtr_nev].type = mtr_tpre_type[i];
+            mtr_ev[mtr_nev].a = mtr_ev[mtr_nev].b = 0;
+            mtr_nev++;
+        }
+    } else if (mtr_t0 < 0) {
+        if (mtr_npre < 16) {
+            mtr_tpre_type[mtr_npre] = type;
+            mtr_tpre[mtr_npre++] = now;
+        }
+        return;
+    }
+    if (mtr_nev < MTR_NEV) {
+        mtr_ev[mtr_nev].t = now - mtr_t0;
+        mtr_ev[mtr_nev].type = type;
+        mtr_ev[mtr_nev].a = a;
+        mtr_ev[mtr_nev].b = b;
+        mtr_nev++;
+    }
+}
+
+static void mtr_dump(void)
+{
+    if (!MPIDI_OFI_mtr_on || mtr_dumped)
+        return;
+    mtr_dumped = 1;
+    char fn[600];
+    snprintf(fn, sizeof(fn), "%s/trace.%d", mtr_dir, MPIR_Process.rank);
+    FILE *f = fopen(fn, "w");
+    if (!f)
+        return;
+    static const char *en[] = { "fence_in", "fence_out", "flush_in", "flush_out", "burst", "gap",
+        "win_create", "win_free"
+    };
+    fprintf(f, "# rank %d abs0 %.0f bin_us %.0f nev %d\n", MPIR_Process.rank, mtr_abs0,
+            MTR_BIN_US, mtr_nev);
+    for (int i = 0; i < mtr_nev; i++)
+        fprintf(f, "E %.1f %s %.1f %.1f\n", mtr_ev[i].t, en[mtr_ev[i].type], mtr_ev[i].a,
+                mtr_ev[i].b);
+    fprintf(f, "# B bin getcall msend ackrecv readdone arrive acksent prog pass pass_pend "
+            "tgt_pend_max org_infly_max\n");
+    for (int b = 0; b <= mtr_maxbin; b++) {
+        fprintf(f, "B %d", b);
+        for (int c = 0; c < MTR_C_NUM + 2; c++)
+            fprintf(f, " %u", mtr_bins[b][c]);
+        fputc('\n', f);
+    }
+    fclose(f);
+}
 static long mw_sent, mw_acked, mw_done, mw_tgt_recv, mw_tgt_ack;      /* TEST-ONLY watch */
 static double mst_now(void);
 /* TEST-ONLY async pass stats while target copies are pending */
@@ -531,10 +673,22 @@ extern double MPIR_T_blocking_copy_us;
 void MPIDI_OFI_mirror_pass_begin(void)
 {
     ps_pass_done = 0;
+    if (MPIDI_OFI_mtr_on) {
+        double now = mtr_now();
+        MPIDI_OFI_mtr_cnt_slow(MTR_C_PASS);
+        if (mst.tgt_pending > 0)
+            MPIDI_OFI_mtr_cnt_slow(MTR_C_PASS_PEND);
+        if (mtr_pass_end_pend > 0 && mst.tgt_pending > 0 && now - mtr_pass_end_t > 1000)
+            MPIDI_OFI_mtr_event(MTR_E_GAP, now - mtr_pass_end_t, (double) mst.tgt_pending);
+    }
 }
 
 void MPIDI_OFI_mirror_pass_end(void)
 {
+    if (MPIDI_OFI_mtr_on) {
+        mtr_pass_end_t = mtr_now();
+        mtr_pass_end_pend = mst.tgt_pending;
+    }
     if (mst.tgt_pending == 0 && ps_pass_done == 0) {
         ps_t_last = 0;
         return;
@@ -593,6 +747,7 @@ static void mst_init(void)
     if (mst_init_done)
         return;
     mst_init_done = 1;
+    mtr_init();
     mst_on = getenv("MPIR_MIRROR_STATS") != NULL;
     const char *c = getenv("MPIR_MIRROR_COPY");
     mst_copy_mode = !c ? 0 : !strcmp(c, "sync") ? 1 : !strcmp(c, "none") ? 2 : 0;
@@ -603,6 +758,8 @@ static double mst_last_activity, mst_last_report;
 
 void MPIDI_OFI_mirror_stats_print(MPIR_Win * win)
 {
+    MPIDI_OFI_MTR_EV(MTR_E_WIN_FREE, 0, 0);
+    mtr_dump();
     if (mst_watch_win == win)
         mst_watch_win = NULL;
     mst_init();
@@ -670,6 +827,9 @@ static int mirror_get_send(struct MPIDI_OFI_mirror_get *origin_context)
     am_hdr.target_offset = origin_context->target_offset;
 
     MPIDI_OFI_WIN(win).mirror_infly++;
+    MPIDI_OFI_MTR_CNT(MTR_C_MSEND);
+    if (MPIDI_OFI_mtr_on)
+        mtr_max(1, MPIDI_OFI_WIN(win).mirror_infly);
     mw_sent++;
     mw_arr(win);
     mw_a_sent[target_rank]++;
@@ -791,6 +951,7 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     void *base_attr = &(MPIDI_OFI_WIN(win).base_attr);
 
     mst_init();
+    MPIDI_OFI_MTR_CNT(MTR_C_ARRIVE);
     mw_tgt_recv++;
     mw_arr(win);
     mw_a_recv[msg_hdr->origin_rank]++;
@@ -851,6 +1012,8 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     p->t_arrive = t_arrive;
     mst.tgt_pending++;
     MST_MAX(mst.tgt_pending_max, mst.tgt_pending);
+    if (MPIDI_OFI_mtr_on)
+        mtr_max(0, mst.tgt_pending);
     mst_watch_win = win;
 
     /* AM handlers run under the lock of the target vci */
@@ -889,6 +1052,7 @@ static int target_mirror_copy_poll(MPIDI_OFI_async_t * thing)
         MPIR_Assertp(rc == MPI_SUCCESS);
 
         mw_tgt_ack++;
+        MPIDI_OFI_MTR_CNT(MTR_C_ACKSENT);
         ps_pass_done++;
         mw_a_acksent[p->origin_rank]++;
         mst.tgt_pending--;
@@ -929,6 +1093,7 @@ int MPIDI_OFI_getack_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     MPI_Aint target_offset = origin_context->target_offset;
 
     mw_acked++;
+    MPIDI_OFI_MTR_CNT(MTR_C_ACKRECV);
     mw_a_acked[target_rank]++;
     if (mst_on) {
         origin_context->t_ack = mst_now();
@@ -981,6 +1146,7 @@ static int rdmaread_completion(void *context)
     MPIDI_OFI_tc_mirror_done(win, origin_context->tc_slot);
     /* runs in progress under the am_vci lock: free the slot, send the next waiting get */
     MPIDI_OFI_WIN(win).mirror_infly--;
+    MPIDI_OFI_MTR_CNT(MTR_C_READDONE);
     mw_done++;
     mst_last_activity = mst_now();
     struct MPIDI_OFI_mirror_get *next = MPIDI_OFI_WIN(win).mirror_pending_head;
@@ -1008,6 +1174,7 @@ static int rdmaread_completion(void *context)
 
 void MPIDI_OFI_mirror_watch(void)
 {
+    MPIDI_OFI_MTR_CNT(MTR_C_PROG);
     MPIR_Win *win = mst_watch_win;
     if (!win)
         return;
