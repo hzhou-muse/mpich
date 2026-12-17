@@ -189,6 +189,8 @@ static int async_send_copy(MPIR_Request * sreq, int nic, uint64_t disp,
     p->disp = disp;
     p->is_done = false;
 
+    /* not an ordered D2H copy entry: after its copy it waits for write credits, which would hold
+     * up the copies behind it */
     mpi_errno = MPIDI_OFI_async_add(MPIDI_OFI_AMREQ_WRITE(sreq).vci_local, send_copy_poll, p);
 
   fn_exit:

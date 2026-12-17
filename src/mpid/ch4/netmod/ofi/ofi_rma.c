@@ -846,7 +846,7 @@ int MPIDI_OFI_get_handler(void *am_hdr, void *data, MPI_Aint in_data_sz,
     mst_watch_win = win;
 
     /* AM handlers run under the lock of the target vci */
-    mpi_errno = MPIDI_OFI_async_add(p->vci_target, target_mirror_copy_poll, p);
+    mpi_errno = MPIDI_OFI_async_D2H_add(p->vci_target, target_mirror_copy_poll, p);
     MPIR_ERR_CHECK(mpi_errno);
 
   fn_exit:

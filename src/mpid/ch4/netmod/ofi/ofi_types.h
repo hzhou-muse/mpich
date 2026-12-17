@@ -316,6 +316,11 @@ typedef struct {
     /* Async things polled by MPIDI_NM_progress on this vci */
     MPIDI_OFI_async_t *async_q;
     bool async_polling;
+    /* GPU copies, one queue per direction (MPIDI_OFI_async_D2H_add/_H2D_add): they complete in
+     * the order they were submitted, so each queue is polled from the head up to the first
+     * copy not done, by one entry in async_q while it is not empty */
+    MPIDI_OFI_async_t *copy_q[2];
+    bool copy_q_polled[2];
 
     /* Sequence number trackers for active messages */
     void *am_send_seq_tracker;

@@ -328,7 +328,7 @@ static int async_recv_copy(MPIR_Request * rreq, void *chunk_buf, MPI_Aint chunk_
     p->chunk_buf = chunk_buf;
     p->chunk_sz = chunk_sz;
 
-    mpi_errno = MPIDI_OFI_async_add(MPIDI_OFI_AMREQ_READ(rreq).vci_local, recv_copy_poll, p);
+    mpi_errno = MPIDI_OFI_async_H2D_add(MPIDI_OFI_AMREQ_READ(rreq).vci_local, recv_copy_poll, p);
 
   fn_exit:
     return mpi_errno;
