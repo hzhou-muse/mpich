@@ -2073,16 +2073,9 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
     ZE_ERR_CHECK(ret);
     assert(cmdl);
     device_state = device_states + dev;
-    static int no_chain = -1;   /* TEST-ONLY: MPL_ZE_NO_CHAIN=1 drops the same-direction wait */
-    if (no_chain < 0)
-        no_chain = getenv("MPL_ZE_NO_CHAIN") != NULL;
-    if (dir != MPL_GPU_COPY_DIRECTION_NONE && !no_chain) {
-        if (device_state->prev_event[dir]) {
-            nevent = 1;
-            pre_event = device_state->prev_event[dir];
-        }
-        device_state->prev_event[dir] = mpl_event;
-    }
+    /* No wait on the previous copy in this direction: each request tests its own event, and
+     * there is no commit-only request on this path (chaining serves the batching of the
+     * regular command list path). */
     ret =
         zeCommandListAppendMemoryCopy(cmdl, dest_ptr, src_ptr, size, mpl_event->event, nevent,
                                       nevent ? &pre_event->event : NULL);
