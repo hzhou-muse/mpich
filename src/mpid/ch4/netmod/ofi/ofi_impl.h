@@ -1001,32 +1001,33 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_gpu_mmap_cached(void **buf, MPI_Datatype 
 
 MPL_STATIC_INLINE_PREFIX MPL_gpu_engine_type_t MPIDI_OFI_gpu_get_send_engine_type(void)
 {
-    if (MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE == MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_compute) {
-        return MPL_GPU_ENGINE_TYPE_COMPUTE;
-    } else if (MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_copy_high_bandwidth) {
-        return MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;
-    } else if (MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_copy_low_latency) {
-        return MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY;
-    } else {
-        return MPL_GPU_ENGINE_TYPE_LAST;
+    switch (MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE) {
+        case MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_any:
+            return MPL_GPU_ENGINE_TYPE_ANY;
+        case MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_compute:
+            return MPL_GPU_ENGINE_TYPE_COMPUTE;
+        case MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_main:
+            return MPL_GPU_ENGINE_TYPE_MAIN;
+        case MPIR_CVAR_CH4_OFI_GPU_SEND_ENGINE_TYPE_link:
+            return MPL_GPU_ENGINE_TYPE_LINK;
+        default:
+            return MPL_GPU_ENGINE_TYPE_LAST;
     }
 }
 
 MPL_STATIC_INLINE_PREFIX MPL_gpu_engine_type_t MPIDI_OFI_gpu_get_recv_engine_type(void)
 {
-    if (MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE ==
-        MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_compute) {
-        return MPL_GPU_ENGINE_TYPE_COMPUTE;
-    } else if (MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_copy_high_bandwidth) {
-        return MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;
-    } else if (MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_copy_low_latency) {
-        return MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY;
-    } else {
-        return MPL_GPU_ENGINE_TYPE_LAST;
+    switch (MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE) {
+        case MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_any:
+            return MPL_GPU_ENGINE_TYPE_ANY;
+        case MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_compute:
+            return MPL_GPU_ENGINE_TYPE_COMPUTE;
+        case MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_main:
+            return MPL_GPU_ENGINE_TYPE_MAIN;
+        case MPIR_CVAR_CH4_OFI_GPU_RECEIVE_ENGINE_TYPE_link:
+            return MPL_GPU_ENGINE_TYPE_LINK;
+        default:
+            return MPL_GPU_ENGINE_TYPE_LAST;
     }
 }
 

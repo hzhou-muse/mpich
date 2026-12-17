@@ -53,14 +53,22 @@ typedef enum {
     MPL_GPU_TYPE_HIP,
 } MPL_gpu_type_t;
 
+/* Engine types say what the caller needs; the backend picks the hardware engine and queue.
+ *   ANY      - default; the backend chooses
+ *   IN_ORDER - copies complete in the order they were submitted (completion can be polled
+ *              from the oldest copy, stopping at the first unfinished one)
+ *   COMPUTE, MAIN, LINK - a specific engine class; for experiments
+ * LAST is not an engine: callers use it to mean "don't use MPL_gpu_imemcpy". */
 typedef enum {
-    MPL_GPU_ENGINE_TYPE_COMPUTE = 0,
-    MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH,
-    MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY,
+    MPL_GPU_ENGINE_TYPE_ANY = 0,
+    MPL_GPU_ENGINE_TYPE_IN_ORDER,
+    MPL_GPU_ENGINE_TYPE_COMPUTE,
+    MPL_GPU_ENGINE_TYPE_MAIN,
+    MPL_GPU_ENGINE_TYPE_LINK,
     MPL_GPU_ENGINE_TYPE_LAST,
 } MPL_gpu_engine_type_t;
 
-#define MPL_GPU_ENGINE_NUM_TYPES 3
+#define MPL_GPU_ENGINE_NUM_TYPES 5
 
 typedef enum {
     MPL_GPU_COPY_D2H = 0,

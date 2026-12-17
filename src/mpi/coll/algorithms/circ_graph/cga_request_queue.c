@@ -853,7 +853,7 @@ static int issue_unpack(MPII_cga_request_queue * queue, int block, int root,
         offset = block * queue->chunk_size;
     }
 
-    int engine_type = MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;  /* TODO: add a cvar */
+    int engine_type = MPL_GPU_ENGINE_TYPE_ANY;  /* TODO: add a cvar */
     mpi_errno = MPIR_Ilocalcopy_gpu(packbuf, nbytes, MPIR_BYTE_INTERNAL, 0, NULL,
                                     dst_buf, queue->count, queue->datatype, offset, dst_attr,
                                     engine_type, 1, areq);
@@ -878,7 +878,7 @@ static int issue_pack(MPII_cga_request_queue * queue, int block, int root, bool 
         src_buf = (char *) src_buf + root * queue->buf_extent;
     }
 
-    int engine_type = MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;  /* TODO: add a cvar */
+    int engine_type = MPL_GPU_ENGINE_TYPE_ANY;  /* TODO: add a cvar */
     MPI_Aint offset = block * queue->chunk_size;
     mpi_errno = MPIR_Ilocalcopy_gpu(src_buf, queue->count, queue->datatype, offset, src_attr,
                                     packbuf, nbytes, MPIR_BYTE_INTERNAL, 0, NULL, engine_type, 1,
@@ -914,7 +914,7 @@ static int issue_staging(MPII_cga_request_queue * queue, int block, int root,
     src_buf += offset;
     dst_buf += offset;
 
-    int engine_type = MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;  /* TODO: add a cvar */
+    int engine_type = MPL_GPU_ENGINE_TYPE_ANY;  /* TODO: add a cvar */
     MPL_pointer_attr_t *src_attr = is_load ? user_attr : NULL;
     MPL_pointer_attr_t *dst_attr = is_load ? NULL : user_attr;
     mpi_errno = MPIR_Ilocalcopy_gpu(src_buf, chunk_count, queue->datatype, 0, src_attr,

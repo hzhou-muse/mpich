@@ -117,7 +117,6 @@ static int known_subdev_count;
 
 
 static char **device_list = NULL;
-static int *engine_conversion = NULL;
 
 #define MPL_ZE_EVENT_POOL_SIZE    (4096)
 
@@ -140,6 +139,7 @@ typedef struct {
     int dev_id;
     unsigned int numQueueGroups;
     MPL_ze_engine_entry_t *engines;
+    int engine_ordinal[MPL_GPU_ENGINE_NUM_TYPES];       /* queue group per engine type, -1 if none */
     MPL_gpu_event *prev_event[MPL_GPU_COPY_DIRECTION_TYPES];    /* for imemcpy */
     MPL_cmdlist_pool_t *last_cmdList_entry[MPL_GPU_COPY_DIRECTION_TYPES];       /* for imemcopy */
 #ifdef ZE_PCI_PROPERTIES_EXT_NAME
@@ -590,12 +590,6 @@ int MPL_gpu_init(int debug_summary)
 
     memset(ipc_max_entries, 0, local_ze_device_count * sizeof(int));
 
-    /* Initialize gpu engine mapping */
-    engine_conversion = (int *) MPL_malloc(sizeof(int) * MPL_GPU_ENGINE_NUM_TYPES, MPL_MEM_OTHER);
-    engine_conversion[MPL_GPU_ENGINE_TYPE_COMPUTE] = 0; // Compute engine
-    engine_conversion[MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH] = 1;     // Main copy engine
-    engine_conversion[MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY] = 2;        // Link copy engine
-
     mypid = getpid();
 
     MPL_initlock_lock(&free_hook_mutex);
@@ -977,14 +971,23 @@ static int gpu_ze_init_driver(void)
                                                  MPL_MEM_OTHER);
         device_state->numQueueGroups = numQueueGroups;
 
+        int compute_ord = -1, main_ord = -1, link_ord = -1;
         for (i = 0; i < numQueueGroups; i++) {
             int ordinal = -1;
             if (queueProperties[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) {
                 ordinal = i;
+                if (compute_ord == -1)
+                    compute_ord = i;
             } else if (queueProperties[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY &&
                        queueProperties[i].numQueues >= 1 &&
                        !(queueProperties[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
                 ordinal = i;
+                /* the main copy engine is a single-queue copy group; link copy engines are a
+                 * multi-queue copy group */
+                if (queueProperties[i].numQueues == 1 && main_ord == -1)
+                    main_ord = i;
+                else if (queueProperties[i].numQueues > 1 && link_ord == -1)
+                    link_ord = i;
             }
             device_state->engines[i].cmdList_pool = NULL;
             device_state->engines[i].curQueue = 0;
@@ -1005,6 +1008,18 @@ static int gpu_ze_init_driver(void)
                        device_state->engines[i].numQueues * sizeof(ze_command_list_handle_t));
             }
         }
+        /* Engine type -> queue group, with fallbacks: no main copy engine -> compute; no link
+         * copy engines -> main. ANY and LINK map the same for now (link queues 1..n-1, see
+         * select_queue); IN_ORDER is queue 0 of the same group. */
+        if (main_ord == -1)
+            main_ord = compute_ord;
+        if (link_ord == -1)
+            link_ord = main_ord;
+        device_state->engine_ordinal[MPL_GPU_ENGINE_TYPE_COMPUTE] = compute_ord;
+        device_state->engine_ordinal[MPL_GPU_ENGINE_TYPE_MAIN] = main_ord;
+        device_state->engine_ordinal[MPL_GPU_ENGINE_TYPE_LINK] = link_ord;
+        device_state->engine_ordinal[MPL_GPU_ENGINE_TYPE_ANY] = link_ord;
+        device_state->engine_ordinal[MPL_GPU_ENGINE_TYPE_IN_ORDER] = link_ord;
 #ifdef ZE_PCI_PROPERTIES_EXT_NAME
         device_state->sys_device_index = -1;
         ze_pci_ext_properties_t pci_property = {
@@ -1260,7 +1275,6 @@ int MPL_gpu_finalize(void)
         MPL_free(device_state->engines);
     }
     MPL_free(device_states);
-    MPL_free(engine_conversion);
 
     MPL_event_pool_destroy();
 
@@ -1853,42 +1867,79 @@ static int get_cmdlist(int dev, int engine, MPL_cmdlist_pool_t ** cl_entry)
     goto fn_exit;
 }
 
+/* Queue index within the queue group of an engine type.
+ *   IN_ORDER - queue 0, reserved. Copies on one immediate command list complete in the order they
+ *              were appended (measured with default lists, which still overlap their execution;
+ *              ZE_COMMAND_QUEUE_FLAG_IN_ORDER would serialize it, at 10-15% of bandwidth).
+ *   ANY, LINK - round robin over queues 1..n-1, so large copies don't wait behind each other or
+ *              behind the in-order queue. With a single queue, everything shares queue 0.
+ *   COMPUTE, MAIN - queue 0, or round robin with MPL_gpu_info.roundrobin_cmdq.
+ */
+static inline int select_queue(MPL_ze_engine_entry_t * engine_state,
+                               MPL_gpu_engine_type_t engine_type, MPL_gpu_copy_direction_t dir)
+{
+    int index;
+    unsigned int n = engine_state->numQueues;
+
+    switch (engine_type) {
+        case MPL_GPU_ENGINE_TYPE_IN_ORDER:
+            index = 0;
+            break;
+        case MPL_GPU_ENGINE_TYPE_ANY:
+        case MPL_GPU_ENGINE_TYPE_LINK:
+            if (n <= 1) {
+                index = 0;
+            } else {
+                if (engine_state->curQueue < 1 || engine_state->curQueue >= n)
+                    engine_state->curQueue = 1;
+                index = engine_state->curQueue++;
+            }
+            break;
+        default:
+            if (!MPL_gpu_info.roundrobin_cmdq) {
+                index = 0;
+            } else if (dir == MPL_GPU_COPY_DIRECTION_NONE) {
+                index = engine_state->curQueue;
+                /* move to next queue */
+                engine_state->curQueue++;
+                if (engine_state->curQueue >= n)
+                    engine_state->curQueue = 0;
+            } else {
+                index = dir % n;
+            }
+            break;
+    }
+    return index;
+}
+
+static inline bool engine_available(int dev, int engine)
+{
+    return engine >= 0 && engine < device_states[dev].numQueueGroups &&
+        device_states[dev].engines[engine].numQueues > 0;
+}
+
 /* immediate command list utility functions */
-static inline int get_immediate_cmdlist(int *dev, MPL_gpu_copy_direction_t dir, int engine,
+static inline int get_immediate_cmdlist(int *dev, MPL_gpu_copy_direction_t dir,
+                                        MPL_gpu_engine_type_t engine_type,
                                         ze_command_list_handle_t * cl)
 {
     int mpl_err = MPL_SUCCESS;
     int ret, index;
     MPL_ze_device_entry_t *device_state;
+    int engine = device_states[*dev].engine_ordinal[engine_type];
 
-    if (engine > device_states[*dev].numQueueGroups - 1 ||
-        device_states[*dev].engines[engine].numQueues == 0) {
+    if (!engine_available(*dev, engine)) {
         /* certain type of engine may not be available on the subdevices */
         *dev = MPL_gpu_get_root_device(*dev);
-        if (device_states[*dev].engines[engine].numQueues == 0)
+        engine = device_states[*dev].engine_ordinal[engine_type];
+        if (!engine_available(*dev, engine))
             goto fn_fail;
     }
     assert(*dev < local_ze_device_count);
     device_state = device_states + *dev;
-    assert(engine < device_state->numQueueGroups);
     MPL_ze_engine_entry_t *engine_state = device_state->engines + engine;
 
-    if (dir == MPL_GPU_COPY_DIRECTION_NONE) {
-        if (MPL_gpu_info.roundrobin_cmdq) {
-            index = engine_state->curQueue;
-            /* move to next queue */
-            engine_state->curQueue++;
-            if (engine_state->curQueue == engine_state->numQueues)
-                engine_state->curQueue = 0;
-        } else {
-            index = 0;
-        }
-    } else {
-        if (MPL_gpu_info.roundrobin_cmdq)
-            index = dir % engine_state->numQueues;
-        else
-            index = 0;
-    }
+    index = select_queue(engine_state, engine_type, dir);
 
     if (!engine_state->cmdlists[index]) {
         assert(engine_state->numQueues);
@@ -1937,9 +1988,11 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
     MPL_cmdlist_pool_t *cmdList_entry;
     int ret;
     int orig_dev = dev;
-    int engine = engine_conversion[engine_type];
+    int engine = device_states[dev].engine_ordinal[engine_type];
 
     assert(dev >= 0 && dev < local_ze_device_count);
+    if (engine < 0)
+        goto fn_fail;
 
     if (dest_ptr && src_ptr) {
         MPL_gpu_event *pre_event = NULL;
@@ -1995,23 +2048,7 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
         MPL_ze_engine_entry_t *engine_state = device_state->engines + engine;
         ret = zeCommandListClose(cmdList);
         ZE_ERR_CHECK(ret);
-        int q_index;
-        if (dir == MPL_GPU_COPY_DIRECTION_NONE) {
-            if (MPL_gpu_info.roundrobin_cmdq) {
-                q_index = engine_state->curQueue;
-                /* move to next queue */
-                engine_state->curQueue++;
-                if (engine_state->curQueue == engine_state->numQueues)
-                    engine_state->curQueue = 0;
-            } else {
-                q_index = 0;
-            }
-        } else {
-            if (MPL_gpu_info.roundrobin_cmdq)
-                q_index = dir % engine_state->numQueues;
-            else
-                q_index = 0;
-        }
+        int q_index = select_queue(engine_state, engine_type, dir);
         assert(engine_state->cmdQueues);
         ze_command_queue_handle_t cmdq = engine_state->cmdQueues[q_index];
         if (cmdq == NULL) {
@@ -2049,17 +2086,10 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
     MPL_gpu_event *mpl_event, *pre_event = NULL;
     ze_command_list_handle_t cmdl;
     int nevent = 0;
-    int engine = -1;
 
     assert(dev >= 0 && dev < local_ze_device_count);
-    /* if engine type does not exist, e.g. link copy does not exist on ATS
-     * use the highest engine number */
+    /* engine types missing on a device fall back at init (see engine_ordinal) */
     assert(engine_type >= 0 && engine_type < MPL_GPU_ENGINE_TYPE_LAST);
-    engine = engine_conversion[engine_type];
-    if (engine >= device_states[dev].numQueueGroups) {
-        engine_type = device_states[dev].numQueueGroups - 1;
-        engine = engine_conversion[engine_type];
-    }
 
     if (!MPL_gpu_info.use_immediate_cmdlist) {
         return MPL_gpu_imemcpy_normal(dest_ptr, src_ptr, size, dev, dir, engine_type, req, commit);
@@ -2069,7 +2099,7 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
 
     ret = MPL_event_pool_get_event(&mpl_event);
     ZE_ERR_CHECK(ret);
-    ret = get_immediate_cmdlist(&dev, dir, engine, &cmdl);
+    ret = get_immediate_cmdlist(&dev, dir, engine_type, &cmdl);
     ZE_ERR_CHECK(ret);
     assert(cmdl);
     device_state = device_states + dev;

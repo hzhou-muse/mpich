@@ -103,7 +103,7 @@ int MPIDI_Self_finalize(void)
         rdata_sz *= recvcnt; \
         MPIR_Localcopy_gpu(sendbuf, sendcnt, sendtype, 0, NULL, \
                            recvbuf, recvcnt, recvtype, 0, NULL, \
-                           MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH, 1); \
+                           MPL_GPU_ENGINE_TYPE_ANY, 1); \
         status.MPI_SOURCE = 0; \
         status.MPI_TAG = tag; \
         if (sdata_sz > rdata_sz) { \

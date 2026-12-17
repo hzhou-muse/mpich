@@ -33,16 +33,16 @@ cvars:
     - name        : MPIR_CVAR_CH4_IPC_GPU_ENGINE_TYPE
       category    : CH4
       type        : enum
-      default     : auto
+      default     : any
       class       : none
       verbosity   : MPI_T_VERBOSITY_USER_BASIC
       scope       : MPI_T_SCOPE_ALL_EQ
       description : |-
-        By default, select engine type automatically
-        auto - select automatically
-        compute - use compute engine
-        copy_high_bandwidth - use high-bandwidth copy engine
-        copy_low_latency - use low-latency copy engine
+        By default, let MPL choose the engine
+        any - let MPL choose the engine
+        compute - use compute engine (experimental)
+        main - use the main copy engine (experimental)
+        link - use the link copy engines (experimental)
 
     - name        : MPIR_CVAR_CH4_IPC_GPU_READ_WRITE_PROTOCOL
       category    : CH4
@@ -60,17 +60,17 @@ cvars:
     - name        : MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE
       category    : CH4
       type        : enum
-      default     : auto
+      default     : any
       class       : none
       verbosity   : MPI_T_VERBOSITY_USER_BASIC
       scope       : MPI_T_SCOPE_ALL_EQ
       description : |-
-        By default, select engine type automatically
+        By default, let MPL choose the engine
         yaksa - don't select, use yaksa
-        auto - select automatically
-        compute - use compute engine
-        copy_high_bandwidth - use high-bandwidth copy engine
-        copy_low_latency - use low-latency copy engine
+        any - let MPL choose the engine
+        compute - use compute engine (experimental)
+        main - use the main copy engine (experimental)
+        link - use the link copy engines (experimental)
 
 === END_MPI_T_CVAR_INFO_BLOCK ===
 */

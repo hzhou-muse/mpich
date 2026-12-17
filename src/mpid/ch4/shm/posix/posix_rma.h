@@ -84,29 +84,17 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_POSIX_compute_accumulate(void *origin_addr,
 MPL_STATIC_INLINE_PREFIX MPL_gpu_engine_type_t MPIDI_RMA_choose_engine(int is_dev1, int dev1,
                                                                        int is_dev2, int dev2)
 {
-    if (MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE == MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_auto) {
-        /* Use the high-bandwidth copy engine when either 1) one of the buffers is a host buffer, or
-         * 2) the copy is to the same device. Otherwise use the low-latency copy engine. */
-        if (!is_dev1 || !is_dev2) {
-            return MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;
-        }
-
-        if (MPL_gpu_query_is_same_dev(dev1, dev2)) {
-            return MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;
-        }
-
-        return MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY;
-    } else if (MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_compute) {
-        return MPL_GPU_ENGINE_TYPE_COMPUTE;
-    } else if (MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_copy_high_bandwidth) {
-        return MPL_GPU_ENGINE_TYPE_COPY_HIGH_BANDWIDTH;
-    } else if (MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE ==
-               MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_copy_low_latency) {
-        return MPL_GPU_ENGINE_TYPE_COPY_LOW_LATENCY;
-    } else {
-        return MPL_GPU_ENGINE_TYPE_LAST;
+    switch (MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE) {
+        case MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_any:
+            return MPL_GPU_ENGINE_TYPE_ANY;
+        case MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_compute:
+            return MPL_GPU_ENGINE_TYPE_COMPUTE;
+        case MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_main:
+            return MPL_GPU_ENGINE_TYPE_MAIN;
+        case MPIR_CVAR_CH4_IPC_GPU_RMA_ENGINE_TYPE_link:
+            return MPL_GPU_ENGINE_TYPE_LINK;
+        default:
+            return MPL_GPU_ENGINE_TYPE_LAST;
     }
 }
 
