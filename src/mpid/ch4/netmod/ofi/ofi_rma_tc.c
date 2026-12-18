@@ -355,6 +355,7 @@ typedef struct MPIDI_OFI_tc {
     tc_flight_t *flights;
     bool registered;
     bool dispatching;           /* dispatch() is walking the ready list */
+    bool relaxed;          /* in a flush that stalled: hard caps only (see tc_flush) */
     /* origin memory kind cache: 2 MB region of the last queried pointer */
     uintptr_t dev_cache_region;
     bool dev_cache_valid, dev_cache_is_dev;
@@ -1210,6 +1211,8 @@ static bool can_send(MPIDI_OFI_tc_t * tc, int t, bool native, double now)
         return true;    /* nothing in flight to t: never hold back */
     if (tc->out_nat[t] >= tc->target_max)
         return false;
+    if (tc->relaxed)
+        return true;    /* stalled flush: the per-target cap only */
     double b = tc_backlog(tc, t, native, now);
     if (b < 0)
         return tc->cold_used[t] < MPIR_CVAR_CH4_RMA_TC_COLD_BUDGET;
@@ -1228,6 +1231,8 @@ static bool can_send_mir(MPIDI_OFI_tc_t * tc, int t, double now)
         return false;   /* hold here rather than in the mirror's own backstop queue */
     if (tc->mir_head - tc->mir_tail >= TC_MIR_RING)
         return false;   /* ring full (an old get still in flight) */
+    if (tc->relaxed)
+        return true;    /* stalled flush: the caps above only, no credits */
     if (tc->mir_nsamp == 0 && tc->mir_inflight < TC_MIR_COLD)
         return true;    /* before the first rate sample */
     return tc->mir_credit > 0;
@@ -1741,7 +1746,11 @@ static bool sync_pending(MPIDI_OFI_tc_t * tc, int target)
 
 /* Synchronization: release all queued gets to target (all targets if < 0), still paced by the
  * budget, before the caller's completion wait. Called with the window's vci lock held. If no
- * get is released and no mirror get completes for 100 ms, the rest goes out at once. */
+ * get is released and no get completes for 100 ms, the flush relaxes: the latency budget and the
+ * mirror credits no longer hold gets back, but the hard caps (per-target reads, the window's
+ * mirror cap, the ring) still do. That is enough for liveness: a get always goes out when nothing
+ * is in flight. Only after 10 s with no progress at all does the rest go out at once, with a
+ * warning, as a last resort against a stuck estimator. */
 int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
 {
     int mpi_errno = MPI_SUCCESS;
@@ -1792,9 +1801,28 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
             prog_mark = mark;
             t0 = tc_now_us();
         }
-        if (tc_now_us() - t0 > 1e5) {
+        double stall = tc_now_us() - t0;
+        static int old_burst = -1;      /* TEST-ONLY: MPIR_TC_FLUSH_OLD=1 restores release-all */
+        if (old_burst < 0)
+            old_burst = getenv("MPIR_TC_FLUSH_OLD") != NULL;
+        if (old_burst && stall > 1e5) {
             tc->st.sync_bursts++;
+            mpi_errno = dispatch(tc, target < 0 ? -2 : target);
+            MPIR_ERR_CHECK(mpi_errno);
+            break;
+        }
+        if (!tc->relaxed && stall > 1e5) {
+            tc->relaxed = true;
+            tc->st.sync_bursts++;       /* now counts relaxations */
             MPIDI_OFI_MTR_EV(MTR_E_BURST, (double) tc->st.held, 0);
+        }
+        if (stall > 1e7) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr, "MPICH RMA traffic control: no progress for 10 s in a flush, "
+                        "releasing all held gets\n");
+            }
             mpi_errno = dispatch(tc, target < 0 ? -2 : target);
             MPIR_ERR_CHECK(mpi_errno);
             break;
@@ -1809,6 +1837,8 @@ int MPIDI_OFI_tc_flush(MPIR_Win * win, int target)
         MPIR_ERR_CHECK(mpi_errno);
     }
   fn_exit:
+    if (tc)
+        tc->relaxed = false;
     MPIDI_OFI_MTR_EV(MTR_E_FLUSH_OUT, 0, 0);
     return mpi_errno;
   fn_fail:
