@@ -946,9 +946,23 @@ int MPIDIG_mpi_win_get_info(MPIR_Win * win, MPIR_Info ** info_p_p)
 #define FTR_MAX 8192
 #define FTR_NV 8         /* t_enter t_bin t_bout n_get t_get_sum t_get_max t_first_get t_last_get */
 int MPIDIG_ftr_on;
+int MPIDIG_ftr_path;
+double MPIDIG_ftr_prog_us;
+extern long MPIR_T_blocking_copy_n;
+extern double MPIR_T_blocking_copy_us;
 static struct {
     double n, sum, max, first, last;    /* gets since the last fence exit */
 } ftr_g;
+/* per path-bit combination (64) x size class (<16K, <64K, >=64K): n, us, prog_us, bcopy_us,
+ * bcopy_n, max_us; plus a log2(us) histogram of call times per combination */
+#define FTR_NP 64
+#define FTR_NS 3
+#define FTR_NQ 6
+#define FTR_NH 20
+static double ftr_ps[FTR_NP][FTR_NS][FTR_NQ];
+static double ftr_ph[FTR_NP][FTR_NH];
+static double ftr_g_prog0, ftr_g_bc0;
+static long ftr_g_bcn0;
 static struct {
     int init, on, nf;
     MPIR_Win *win;
@@ -995,9 +1009,38 @@ static void ftr_sync(MPIR_Comm * comm, double *off, double *ts)
     }
 }
 
+double MPIDIG_ftr_time(void)
+{
+    return ftr_now();
+}
+
+void MPIDIG_ftr_get_end2(double t0, MPI_Aint bytes)
+{
+    double t = ftr_now(), d = t - t0;
+    int p = MPIDIG_ftr_path & (FTR_NP - 1);
+    int sc = bytes < 16384 ? 0 : bytes < 65536 ? 1 : 2;
+    double *q = ftr_ps[p][sc];
+    q[0] += 1;
+    q[1] += d;
+    q[2] += MPIDIG_ftr_prog_us - ftr_g_prog0;
+    q[3] += MPIR_T_blocking_copy_us - ftr_g_bc0;
+    q[4] += MPIR_T_blocking_copy_n - ftr_g_bcn0;
+    if (d > q[5])
+        q[5] = d;
+    int h = 0;
+    while (h < FTR_NH - 1 && d >= (double) (1 << h))
+        h++;
+    ftr_ph[p][h] += 1;
+    MPIDIG_ftr_get_end(t0);
+}
+
 double MPIDIG_ftr_get_begin(void)
 {
     double t = ftr_now();
+    MPIDIG_ftr_path = 0;
+    ftr_g_prog0 = MPIDIG_ftr_prog_us;
+    ftr_g_bc0 = MPIR_T_blocking_copy_us;
+    ftr_g_bcn0 = MPIR_T_blocking_copy_n;
     if (ftr_g.n == 0)
         ftr_g.first = t;
     return t;
@@ -1065,6 +1108,52 @@ void MPIDIG_ftr_free(MPIR_Win * win)
         all = malloc((size_t) n * nf * FTR_NV * sizeof(double));
     MPIR_Gather_impl(ftr.t, nf * FTR_NV * sizeof(double), MPIR_BYTE_INTERNAL, all,
                      nf * FTR_NV * sizeof(double), MPIR_BYTE_INTERNAL, 0, comm);
+    {
+        int np = FTR_NP * FTR_NS * FTR_NQ + FTR_NP * FTR_NH;
+        double *mine = malloc(np * sizeof(double)), *allp = NULL;
+        memcpy(mine, ftr_ps, sizeof(ftr_ps));
+        memcpy(mine + FTR_NP * FTR_NS * FTR_NQ, ftr_ph, sizeof(ftr_ph));
+        if (me == 0)
+            allp = malloc((size_t) n * np * sizeof(double));
+        MPIR_Gather_impl(mine, np * sizeof(double), MPIR_BYTE_INTERNAL, allp,
+                         np * sizeof(double), MPIR_BYTE_INTERNAL, 0, comm);
+        if (me == 0) {
+            char pf[600];
+            snprintf(pf, sizeof(pf), "%s.paths", ftr.prefix);
+            FILE *g = fopen(pf, "w");
+            if (g) {
+                fprintf(g, "# P rank pathbits sizeclass n us prog_us bcopy_us bcopy_n max_us\n"
+                        "# H rank pathbits hist[log2 us buckets 0..%d]\n"
+                        "# bits: 1 shm 2 native 4 mirror 8 am 16 ambatch 32 held; size <16K <64K >=64K\n",
+                        FTR_NH - 1);
+                for (int r = 0; r < n; r++) {
+                    double *x = allp + (size_t) r * np;
+                    for (int p = 0; p < FTR_NP; p++)
+                        for (int sc = 0; sc < FTR_NS; sc++) {
+                            double *q = x + (p * FTR_NS + sc) * FTR_NQ;
+                            if (q[0] > 0)
+                                fprintf(g, "P %d %d %d %.0f %.0f %.0f %.0f %.0f %.0f\n", r, p, sc,
+                                        q[0], q[1], q[2], q[3], q[4], q[5]);
+                        }
+                    for (int p = 0; p < FTR_NP; p++) {
+                        double *h = x + FTR_NP * FTR_NS * FTR_NQ + p * FTR_NH;
+                        double tot = 0;
+                        for (int i = 0; i < FTR_NH; i++)
+                            tot += h[i];
+                        if (tot == 0)
+                            continue;
+                        fprintf(g, "H %d %d", r, p);
+                        for (int i = 0; i < FTR_NH; i++)
+                            fprintf(g, " %.0f", h[i]);
+                        fputc('\n', g);
+                    }
+                }
+                fclose(g);
+            }
+            free(allp);
+        }
+        free(mine);
+    }
     if (me != 0)
         return;
     /* local time of rank r -> rank-0 time, offset interpolated between the two syncs */

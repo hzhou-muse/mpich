@@ -85,6 +85,8 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_get(void *origin_addr,
                                  winattr);
 #else
     if (MPIDI_av_is_local(av))
+        MPIDIG_FTR_PATH(FTR_P_SHM);     /* TEST-ONLY */
+    if (MPIDI_av_is_local(av))
         mpi_errno = MPIDI_SHM_mpi_get(origin_addr, origin_count, origin_datatype,
                                       target_rank, target_disp, target_count, target_datatype, win,
                                       winattr);
@@ -456,8 +458,11 @@ MPL_STATIC_INLINE_PREFIX int MPID_Get(void *origin_addr,
     double ftr_t0 = MPIDIG_ftr_on ? MPIDIG_ftr_get_begin() : 0;    /* TEST-ONLY */
     mpi_errno = MPIDI_get(origin_addr, origin_count, origin_datatype,
                           target_rank, target_disp, target_count, target_datatype, win);
-    if (MPIDIG_ftr_on)
-        MPIDIG_ftr_get_end(ftr_t0);
+    if (MPIDIG_ftr_on) {
+        MPI_Aint ftr_sz;
+        MPIR_Datatype_get_size_macro(origin_datatype, ftr_sz);
+        MPIDIG_ftr_get_end2(ftr_t0, ftr_sz * origin_count);
+    }
     MPIR_ERR_CHECK(mpi_errno);
   fn_exit:
     MPIR_FUNC_EXIT;

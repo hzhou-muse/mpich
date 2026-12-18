@@ -77,6 +77,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_NM_progress(int vci, int *made_progress)
     struct fi_cq_tagged_entry wc[MPIDI_OFI_NUM_CQ_ENTRIES];
     ssize_t ret;
     MPIR_FUNC_ENTER;
+    double ftr_t0 = MPIDIG_ftr_on ? MPIDIG_ftr_time() : 0;      /* TEST-ONLY */
 
     if (vci >= MPIDI_OFI_global.num_vcis) {
         /* The requests generated from ofi will have vci within our range.
@@ -126,6 +127,8 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_NM_progress(int vci, int *made_progress)
     }
 
   fn_exit:
+    if (MPIDIG_ftr_on)
+        MPIDIG_ftr_prog_us += MPIDIG_ftr_time() - ftr_t0;
     MPIR_FUNC_EXIT;
     return mpi_errno;
   fn_fail:

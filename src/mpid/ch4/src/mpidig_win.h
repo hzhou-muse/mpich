@@ -88,8 +88,17 @@ int MPIDIG_mpi_win_free(MPIR_Win ** win_ptr);
 enum { MPIDIG_FTR_ENTER, MPIDIG_FTR_BARRIER_IN, MPIDIG_FTR_BARRIER_OUT };
 void MPIDIG_ftr_fence(MPIR_Win * win, int stage);
 extern int MPIDIG_ftr_on;
+/* path bits set inside one MPI_Get */
+enum { FTR_P_SHM = 1, FTR_P_NATIVE = 2, FTR_P_MIRROR = 4, FTR_P_AM = 8, FTR_P_AMBATCH = 16,
+    FTR_P_HELD = 32
+};
+extern int MPIDIG_ftr_path;
+extern double MPIDIG_ftr_prog_us;
+#define MPIDIG_FTR_PATH(bit) do { if (unlikely(MPIDIG_ftr_on)) MPIDIG_ftr_path |= (bit); } while (0)
 double MPIDIG_ftr_get_begin(void);
 void MPIDIG_ftr_get_end(double t0);
+void MPIDIG_ftr_get_end2(double t0, MPI_Aint bytes);
+double MPIDIG_ftr_time(void);
 void MPIDIG_ftr_free(MPIR_Win * win);
 int MPIDIG_mpi_win_create(void *base, MPI_Aint length, int disp_unit, MPIR_Info * info,
                           MPIR_Comm * comm_ptr, MPIR_Win ** win_ptr);

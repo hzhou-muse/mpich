@@ -578,6 +578,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
 
     if (MPIDI_OFI_ENABLE_RMA && (winattr & MPIDI_WINATTR_NM_REACHABLE) &&
         MPIDI_OFI_gpu_rma_enabled(origin_addr)) {
+        MPIDIG_FTR_PATH(FTR_P_NATIVE);  /* TEST-ONLY */
         mpi_errno = MPIDI_OFI_do_get(origin_addr, origin_count, origin_datatype, target_rank,
                                      target_disp, target_count, target_datatype, win, av,
                                      winattr, request);
@@ -588,6 +589,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
                             target_count, target_datatype, win, winattr, request)) {
         /* RDMA read from the target's host mirror instead of a per-op registered pack buffer */
         MPIDIG_RMA_OP_CHECK_SYNC(target_rank, win);
+        MPIDIG_FTR_PATH(FTR_P_MIRROR);  /* TEST-ONLY */
         mpi_errno = MPIDI_OFI_mirror_get(origin_addr, origin_count, origin_datatype,
                                          target_rank, target_disp, target_count,
                                          target_datatype, win);
@@ -595,6 +597,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_OFI_get_direct(void *origin_addr,
     }
 
     MPIDI_OFI_register_am_bufs();
+    MPIDIG_FTR_PATH(FTR_P_AM);  /* TEST-ONLY */
     if (request) {
         mpi_errno = MPIDIG_mpi_rget(origin_addr, origin_count, origin_datatype, target_rank,
                                     target_disp, target_count, target_datatype, win, request);

@@ -1135,6 +1135,7 @@ static int issue_single(MPIDI_OFI_tc_t * tc, tc_queue_t * q, tc_entry_t * e, dou
 static int issue_am_batch(MPIDI_OFI_tc_t * tc, tc_queue_t * q, tc_entry_t * e, int m,
                           MPI_Aint bytes)
 {
+    MPIDIG_FTR_PATH(FTR_P_AMBATCH);     /* TEST-ONLY */
     int mpi_errno = MPI_SUCCESS;
     MPIR_Request *ireq = NULL;
     void **ptrs = NULL;
@@ -1310,6 +1311,7 @@ static int dispatch(MPIDI_OFI_tc_t * tc, int force)
 static int append_entry(MPIDI_OFI_tc_t * tc, int target, MPIDI_av_entry_t * av, bool is_dev,
                         bool native, bool mirror, tc_entry_t * e)
 {
+    MPIDIG_FTR_PATH(FTR_P_HELD);        /* TEST-ONLY */
     int mpi_errno = MPI_SUCCESS;
     tc_queue_t **qs = mirror ? tc->qm : tc->q;
     tc_queue_t *q = qs[target];
