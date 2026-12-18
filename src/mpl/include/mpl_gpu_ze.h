@@ -46,6 +46,7 @@ typedef struct MPL_cmdlist_pool {
 typedef struct MPL_ze_event {
     ze_event_handle_t event;
     int refcnt;                 /* the copy that signals it, plus each request holding it */
+    unsigned long probe_seq;    /* TEST-ONLY copy probe: issue sequence of its copy */
     struct MPL_ze_event *next, *prev;
 } MPL_gpu_event;
 

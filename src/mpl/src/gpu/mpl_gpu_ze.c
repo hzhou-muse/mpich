@@ -1226,8 +1226,12 @@ static void free_affinity_mask(affinity_mask_t * mask)
     }
 }
 
+static void cp_dump(void);      /* TEST-ONLY */
+static int cp_last_q = -1;      /* TEST-ONLY: queue slot of the last command list selected */
+
 int MPL_gpu_finalize(void)
 {
+    cp_dump();  /* TEST-ONLY */
     int i, j, k;
 
     MPL_free(ipc_max_entries);
@@ -1835,6 +1839,267 @@ static int create_cmdqueue(int dev, int engine)
     goto fn_exit;
 }
 
+
+/* ---- TEST-ONLY copy-issue probe (env MPL_COPY_PROBE=<prefix>) ----
+ * Per copy: time of event get, command list selection, append (and close+execute on the regular
+ * path). For copies over 1 ms: thread CPU time, voluntary/involuntary context switches, queue,
+ * size, whether the previous copy on that queue was done before the append, and how many of the
+ * last 64 copies on that queue were unfinished afterwards. A watchdog thread signals the issuing
+ * thread every 5 ms while one copy issue is in progress and records its stack. Written at
+ * MPL_gpu_finalize to <prefix>.<rank>. */
+#include <pthread.h>
+#include <signal.h>
+#include <execinfo.h>
+#include <sys/resource.h>
+#define CP_NSEG 4               /* event, cmdlist, append, close+execute */
+#define CP_NREC 2048
+#define CP_NSTK 512
+#define CP_DEPTH 24
+#define CP_NQ 64                /* (engine, queue) slots */
+#define CP_HIST 64
+static int cp_init_done, cp_on;
+static char cp_prefix[512];
+static double cp_seg_sum[2][CP_NSEG], cp_seg_max[2][CP_NSEG], cp_n[2];
+static struct cp_rec {
+    double tot, seg[CP_NSEG], cpu, t;
+    long nvcsw, nivcsw;
+    int q, imm, prev_done, unfinished, nstk;
+    size_t size;
+    unsigned long id;
+} *cp_rec;
+static int cp_nrec;
+static long cp_nslow;
+static struct cp_stk {
+    unsigned long id;
+    double at;
+    int n;
+    void *pc[CP_DEPTH];
+} *cp_stk;
+static volatile int cp_nstk;
+static volatile int cp_in_issue;
+static volatile double cp_issue_t0;
+static volatile unsigned long cp_issue_id;
+static volatile double cp_next_sample;
+static pthread_t cp_main, cp_wd;
+static MPL_gpu_event *cp_last[CP_NQ][CP_HIST];
+static unsigned long cp_last_seq[CP_NQ][CP_HIST];
+static int cp_last_pos[CP_NQ];
+static unsigned long cp_seq;
+
+static double cp_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static double cp_cpu(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static void cp_sig(int sig)
+{
+    (void) sig;
+    int k = __atomic_fetch_add(&cp_nstk, 1, __ATOMIC_RELAXED);
+    if (k >= CP_NSTK)
+        return;
+    cp_stk[k].id = cp_issue_id;
+    cp_stk[k].at = cp_now() - cp_issue_t0;
+    cp_stk[k].n = backtrace(cp_stk[k].pc, CP_DEPTH);
+}
+
+static void *cp_watchdog(void *arg)
+{
+    (void) arg;
+    struct timespec ts = { 0, 1000000 };        /* 1 ms */
+    while (1) {
+        nanosleep(&ts, NULL);
+        if (cp_in_issue) {
+            double now = cp_now();
+            if (now - cp_issue_t0 > 5000 && now >= cp_next_sample) {
+                cp_next_sample = now + 5000;
+                pthread_kill(cp_main, SIGPROF);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void cp_init(void)
+{
+    if (cp_init_done)
+        return;
+    cp_init_done = 1;
+    const char *p = getenv("MPL_COPY_PROBE");
+    if (!p)
+        return;
+    snprintf(cp_prefix, sizeof(cp_prefix), "%s", p);
+    cp_rec = calloc(CP_NREC, sizeof(*cp_rec));
+    cp_stk = calloc(CP_NSTK, sizeof(*cp_stk));
+    if (!cp_rec || !cp_stk)
+        return;
+    void *warm[4];
+    backtrace(warm, 4);         /* load libgcc before any signal */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cp_sig;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+    cp_main = pthread_self();
+    if (pthread_create(&cp_wd, NULL, cp_watchdog, NULL) == 0)
+        cp_on = 1;
+}
+
+struct cp_ctx {
+    double t[CP_NSEG + 1];
+    int nt;
+    double cpu0;
+    long nv0, niv0;
+    int prev_done;
+    unsigned long id;
+};
+
+static void cp_begin(struct cp_ctx *c)
+{
+    cp_init();
+    if (!cp_on)
+        return;
+    struct rusage ru;
+    getrusage(RUSAGE_THREAD, &ru);
+    c->nv0 = ru.ru_nvcsw;
+    c->niv0 = ru.ru_nivcsw;
+    c->cpu0 = cp_cpu();
+    c->nt = 0;
+    c->prev_done = -1;
+    c->id = ++cp_seq;
+    c->t[c->nt++] = cp_now();
+    cp_issue_t0 = c->t[0];
+    cp_issue_id = c->id;
+    cp_next_sample = 0;
+    __atomic_store_n(&cp_in_issue, 1, __ATOMIC_RELEASE);
+}
+
+static void cp_mark(struct cp_ctx *c)
+{
+    if (cp_on && c->nt <= CP_NSEG)
+        c->t[c->nt++] = cp_now();
+}
+
+/* previous copy on queue slot q done? (before the append) */
+static void cp_prev(struct cp_ctx *c, int q)
+{
+    if (!cp_on || q < 0 || q >= CP_NQ)
+        return;
+    int pos = (cp_last_pos[q] + CP_HIST - 1) % CP_HIST;
+    MPL_gpu_event *e = cp_last[q][pos];
+    if (e && e->probe_seq == cp_last_seq[q][pos])
+        c->prev_done = zeEventQueryStatus(e->event) == ZE_RESULT_SUCCESS;
+}
+
+static void cp_end(struct cp_ctx *c, int imm, int q, size_t size, MPL_gpu_event * ev)
+{
+    if (!cp_on)
+        return;
+    __atomic_store_n(&cp_in_issue, 0, __ATOMIC_RELEASE);
+    double tend = cp_now();
+    if (c->nt <= CP_NSEG)
+        c->t[c->nt++] = tend;
+    double tot = tend - c->t[0];
+    cp_n[imm]++;
+    for (int k = 0; k + 1 < c->nt; k++) {
+        double d = c->t[k + 1] - c->t[k];
+        cp_seg_sum[imm][k] += d;
+        if (d > cp_seg_max[imm][k])
+            cp_seg_max[imm][k] = d;
+    }
+    if (q >= 0 && q < CP_NQ && ev) {
+        ev->probe_seq = c->id;
+        cp_last[q][cp_last_pos[q]] = ev;
+        cp_last_seq[q][cp_last_pos[q]] = c->id;
+        cp_last_pos[q] = (cp_last_pos[q] + 1) % CP_HIST;
+    }
+    if (tot <= 1000)
+        return;
+    cp_nslow++;
+    if (cp_nrec >= CP_NREC)
+        return;
+    struct cp_rec *r = &cp_rec[cp_nrec++];
+    struct rusage ru;
+    getrusage(RUSAGE_THREAD, &ru);
+    r->tot = tot;
+    for (int k = 0; k < CP_NSEG; k++)
+        r->seg[k] = k + 1 < c->nt ? c->t[k + 1] - c->t[k] : 0;
+    r->cpu = cp_cpu() - c->cpu0;
+    r->nvcsw = ru.ru_nvcsw - c->nv0;
+    r->nivcsw = ru.ru_nivcsw - c->niv0;
+    r->q = q;
+    r->imm = imm;
+    r->size = size;
+    r->prev_done = c->prev_done;
+    r->id = c->id;
+    r->t = c->t[0];
+    int unf = 0;
+    if (q >= 0 && q < CP_NQ)
+        for (int i = 0; i < CP_HIST; i++) {
+            MPL_gpu_event *e = cp_last[q][i];
+            if (e && e->probe_seq == cp_last_seq[q][i] &&
+                zeEventQueryStatus(e->event) != ZE_RESULT_SUCCESS)
+                unf++;
+        }
+    r->unfinished = unf;
+}
+
+static void cp_dump(void)
+{
+    if (!cp_on)
+        return;
+    __atomic_store_n(&cp_in_issue, 0, __ATOMIC_RELEASE);
+    const char *rk = getenv("PALS_RANKID");
+    if (!rk)
+        rk = getenv("PMI_RANK");
+    char fn[600];
+    snprintf(fn, sizeof(fn), "%s.%s", cp_prefix, rk ? rk : "x");
+    FILE *f = fopen(fn, "w");
+    if (!f)
+        return;
+    static const char *sn[CP_NSEG] = { "event", "cmdlist", "append", "close_exec" };
+    for (int imm = 0; imm < 2; imm++) {
+        fprintf(f, "T imm %d n %.0f", imm, cp_n[imm]);
+        for (int k = 0; k < CP_NSEG; k++)
+            fprintf(f, " %s %.0f/%.0f", sn[k], cp_seg_sum[imm][k], cp_seg_max[imm][k]);
+        fputc('\n', f);
+    }
+    fprintf(f, "# S id t0 imm q size tot_us event cmdlist append close_exec cpu_us nvcsw nivcsw "
+            "prev_done unfinished_of_last64 (n_slow %ld)\n", cp_nslow);
+    for (int i = 0; i < cp_nrec; i++) {
+        struct cp_rec *r = &cp_rec[i];
+        fprintf(f, "S %lu %.0f %d %d %zu %.0f %.0f %.0f %.0f %.0f %.0f %ld %ld %d %d\n", r->id,
+                r->t, r->imm, r->q, r->size, r->tot, r->seg[0], r->seg[1], r->seg[2], r->seg[3],
+                r->cpu, r->nvcsw, r->nivcsw, r->prev_done, r->unfinished);
+    }
+    int ns = cp_nstk < CP_NSTK ? cp_nstk : CP_NSTK;
+    for (int i = 0; i < ns; i++) {
+        fprintf(f, "K %lu %.0f", cp_stk[i].id, cp_stk[i].at);
+        for (int j = 0; j < cp_stk[i].n; j++) {
+            Dl_info di;
+            if (dladdr(cp_stk[i].pc[j], &di) && di.dli_fname) {
+                const char *b = strrchr(di.dli_fname, '/');
+                fprintf(f, " %s:%s+0x%lx", b ? b + 1 : di.dli_fname,
+                        di.dli_sname ? di.dli_sname : "?",
+                        (unsigned long) ((char *) cp_stk[i].pc[j] -
+                                         (char *) (di.dli_saddr ? di.dli_saddr : di.dli_fbase)));
+            } else {
+                fprintf(f, " %p", cp_stk[i].pc[j]);
+            }
+        }
+        fputc('\n', f);
+    }
+    fclose(f);
+}
+
 static int get_cmdlist(int dev, int engine, MPL_cmdlist_pool_t ** cl_entry)
 {
     int mpl_err = MPL_SUCCESS;
@@ -1960,6 +2225,7 @@ static inline int get_immediate_cmdlist(int *dev, MPL_gpu_copy_direction_t dir,
     MPL_ze_engine_entry_t *engine_state = device_state->engines + engine;
 
     index = select_queue(engine_state, engine_type, dir);
+    cp_last_q = engine * 8 + index;     /* TEST-ONLY */
 
     if (!engine_state->cmdlists[index]) {
         assert(engine_state->numQueues);
@@ -2017,11 +2283,17 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
     if (engine < 0)
         goto fn_fail;
 
+    struct cp_ctx cpc;  /* TEST-ONLY */
+    cp_begin(&cpc);
+    MPL_gpu_event *cp_ev = NULL;
+    int cp_q = -1;
     if (dest_ptr && src_ptr) {
         MPL_gpu_event *pre_event = NULL;
         int nevent = 0;
         ret = MPL_event_pool_get_event(&mpl_event);
         ZE_ERR_CHECK(ret);
+        cp_mark(&cpc);
+        cp_ev = mpl_event;
         device_state = device_states + dev;
         if (dir == MPL_GPU_COPY_DIRECTION_NONE) {
             ret = get_cmdlist(orig_dev, engine, &cmdList_entry);
@@ -2046,10 +2318,12 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
             device_state->prev_event[dir] = mpl_event;
         }
         assert(dev < local_ze_device_count);
+        cp_mark(&cpc);
         ret =
             zeCommandListAppendMemoryCopy(cmdList, dest_ptr, src_ptr, size, mpl_event->event,
                                           nevent, pre_event ? &pre_event->event : NULL);
         ZE_ERR_CHECK(ret);
+        cp_mark(&cpc);
         req->gpu_event = mpl_event;
         req->dep_event = pre_event;
         if (pre_event) {
@@ -2083,6 +2357,7 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
         }
         ret = zeCommandQueueExecuteCommandLists(cmdq, 1, &cmdList, NULL);
         ZE_ERR_CHECK(ret);
+        cp_q = 32 + engine * 8 + q_index;       /* TEST-ONLY */
         req->cmdList = cmdList_entry;
         if (dir != MPL_GPU_COPY_DIRECTION_NONE)
             device_states[orig_dev].last_cmdList_entry[dir] = NULL;
@@ -2090,6 +2365,7 @@ static int MPL_gpu_imemcpy_normal(void *dest_ptr, void *src_ptr, size_t size, in
         /* continue building the command list till done */
         req->cmdList = NULL;
     }
+    cp_end(&cpc, 0, cp_q, size, cp_ev); /* TEST-ONLY */
 
   fn_exit:
     return mpl_err;
@@ -2120,10 +2396,15 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
 
     assert(dest_ptr && src_ptr);
 
+    struct cp_ctx cpc;  /* TEST-ONLY */
+    cp_begin(&cpc);
     ret = MPL_event_pool_get_event(&mpl_event);
     ZE_ERR_CHECK(ret);
+    cp_mark(&cpc);
     ret = get_immediate_cmdlist(&dev, dir, engine_type, &cmdl);
     ZE_ERR_CHECK(ret);
+    cp_mark(&cpc);
+    cp_prev(&cpc, cp_last_q);
     assert(cmdl);
     device_state = device_states + dev;
     /* No wait on the previous copy in this direction: each request tests its own event, and
@@ -2133,6 +2414,7 @@ int MPL_gpu_imemcpy(void *dest_ptr, void *src_ptr, size_t size, int dev,
         zeCommandListAppendMemoryCopy(cmdl, dest_ptr, src_ptr, size, mpl_event->event, nevent,
                                       nevent ? &pre_event->event : NULL);
     ZE_ERR_CHECK(ret);
+    cp_end(&cpc, 1, cp_last_q, size, mpl_event);        /* TEST-ONLY */
     req->cmdList = NULL;
     req->gpu_event = mpl_event;
     req->dep_event = pre_event;
