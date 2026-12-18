@@ -963,6 +963,16 @@ static double ftr_ps[FTR_NP][FTR_NS][FTR_NQ];
 static double ftr_ph[FTR_NP][FTR_NH];
 static double ftr_g_prog0, ftr_g_bc0;
 static long ftr_g_bcn0;
+/* SHM get segments (MR_PREFERRED GPU path): per segment sum, max, slow calls it dominated; then
+ * n_calls, n_slow (> 1 ms), slow_us, slow calls with event pool growth, with cmdlist creation,
+ * event pool us inside slow calls, cmdlist us inside slow calls, event pools in all calls,
+ * event pool us in all calls */
+#define FTR_SHM_NV (FTR_SHM_NSEG * 3 + 9)
+static double ftr_shm[FTR_SHM_NV];
+extern double MPL_T_evpool_us, MPL_T_cmdl_us;
+extern long MPL_T_evpool_n, MPL_T_cmdl_n;
+static double shm_ep_us0, shm_cl_us0;
+static long shm_ep_n0, shm_cl_n0;
 static struct {
     int init, on, nf;
     MPIR_Win *win;
@@ -1012,6 +1022,48 @@ static void ftr_sync(MPIR_Comm * comm, double *off, double *ts)
 double MPIDIG_ftr_time(void)
 {
     return ftr_now();
+}
+
+void MPIDIG_ftr_shm_begin(void)
+{
+    shm_ep_us0 = MPL_T_evpool_us;
+    shm_ep_n0 = MPL_T_evpool_n;
+    shm_cl_us0 = MPL_T_cmdl_us;
+    shm_cl_n0 = MPL_T_cmdl_n;
+}
+
+void MPIDIG_ftr_shm_end(const double *t, int nt)
+{
+    double *b = ftr_shm + FTR_SHM_NSEG * 3;
+    double tot = t[nt - 1] - t[0];
+    int dom = -1;
+    double dmax = -1;
+    for (int k = 0; k + 1 < nt && k < FTR_SHM_NSEG; k++) {
+        double d = t[k + 1] - t[k];
+        ftr_shm[k * 3] += d;
+        if (d > ftr_shm[k * 3 + 1])
+            ftr_shm[k * 3 + 1] = d;
+        if (d > dmax) {
+            dmax = d;
+            dom = k;
+        }
+    }
+    long dep = MPL_T_evpool_n - shm_ep_n0, dcl = MPL_T_cmdl_n - shm_cl_n0;
+    b[0] += 1;
+    b[7] += dep;
+    b[8] += MPL_T_evpool_us - shm_ep_us0;
+    if (tot > 1000) {
+        b[1] += 1;
+        b[2] += tot;
+        if (dom >= 0)
+            ftr_shm[dom * 3 + 2] += 1;
+        if (dep)
+            b[3] += 1;
+        if (dcl)
+            b[4] += 1;
+        b[5] += MPL_T_evpool_us - shm_ep_us0;
+        b[6] += MPL_T_cmdl_us - shm_cl_us0;
+    }
 }
 
 void MPIDIG_ftr_get_end2(double t0, MPI_Aint bytes)
@@ -1153,6 +1205,32 @@ void MPIDIG_ftr_free(MPIR_Win * win)
             free(allp);
         }
         free(mine);
+    }
+    {
+        double *alls = NULL;
+        if (me == 0)
+            alls = malloc((size_t) n * FTR_SHM_NV * sizeof(double));
+        MPIR_Gather_impl(ftr_shm, FTR_SHM_NV * sizeof(double), MPIR_BYTE_INTERNAL, alls,
+                         FTR_SHM_NV * sizeof(double), MPIR_BYTE_INTERNAL, 0, comm);
+        if (me == 0) {
+            char sf[600];
+            snprintf(sf, sizeof(sf), "%s.shm", ftr.prefix);
+            FILE *g = fopen(sf, "w");
+            if (g) {
+                fprintf(g, "# rank | per segment (attr_o attr_t mmap copy enq): sum_us max_us "
+                        "slow_dominated | n slow slow_us slow_w_evpool slow_w_cmdl "
+                        "evpool_us_in_slow cmdl_us_in_slow evpools_all evpool_us_all\n");
+                for (int r = 0; r < n; r++) {
+                    double *x = alls + (size_t) r * FTR_SHM_NV;
+                    fprintf(g, "%d", r);
+                    for (int i = 0; i < FTR_SHM_NV; i++)
+                        fprintf(g, " %.0f", x[i]);
+                    fputc('\n', g);
+                }
+                fclose(g);
+            }
+            free(alls);
+        }
     }
     if (me != 0)
         return;

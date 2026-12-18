@@ -1308,7 +1308,27 @@ int MPL_gpu_local_to_global_dev_id(int local_dev_id)
     return local_to_global_map[local_dev_id];
 }
 
+/* TEST-ONLY counters, read by the ch4 fence trace */
+double MPL_T_evpool_us, MPL_T_cmdl_us;
+long MPL_T_evpool_n, MPL_T_cmdl_n;
+static double mpl_t_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static int MPL_event_pool_add_new_pool_impl(void);
 static int MPL_event_pool_add_new_pool(void)
+{
+    double t0 = mpl_t_now();
+    int rc = MPL_event_pool_add_new_pool_impl();
+    MPL_T_evpool_us += mpl_t_now() - t0;
+    MPL_T_evpool_n++;
+    return rc;
+}
+
+static int MPL_event_pool_add_new_pool_impl(void)
 {
     int mpl_err = MPL_SUCCESS;
     int ret;
@@ -1943,6 +1963,8 @@ static inline int get_immediate_cmdlist(int *dev, MPL_gpu_copy_direction_t dir,
 
     if (!engine_state->cmdlists[index]) {
         assert(engine_state->numQueues);
+        double mpl_t0 = mpl_t_now();    /* TEST-ONLY */
+        MPL_T_cmdl_n++;
 
         for (int i = 0; i < engine_state->numQueues; i++) {
             ze_command_queue_desc_t cmdQueueDesc = {
@@ -1958,6 +1980,7 @@ static inline int get_immediate_cmdlist(int *dev, MPL_gpu_copy_direction_t dir,
                                                &engine_state->cmdlists[i]);
             ZE_ERR_CHECK(ret);
         }
+        MPL_T_cmdl_us += mpl_t_now() - mpl_t0;
     }
     assert(engine_state->cmdlists[index]);
 

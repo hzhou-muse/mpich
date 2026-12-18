@@ -257,11 +257,20 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_POSIX_do_get(void *origin_addr,
     if (origin_data_sz == 0 || target_data_sz == 0)
         goto fn_exit;
 
+    /* TEST-ONLY segment timing */
+    double ftr_t[6];
+    int ftr_nt = 0;
+    if (MPIDIG_ftr_on) {
+        MPIDIG_ftr_shm_begin();
+        ftr_t[ftr_nt++] = MPIDIG_ftr_time();
+    }
+#define FTR_MARK() do { if (MPIDIG_ftr_on && ftr_nt < 6) ftr_t[ftr_nt++] = MPIDIG_ftr_time(); } while (0)
 #ifdef MPIDI_CH4_SHM_ENABLE_GPU
     MPIR_GPU_query_pointer_attr(origin_addr, &origin_attr);
     if (MPL_gpu_attr_is_dev(&origin_attr))
         origin_dev_id = MPL_gpu_local_to_global_dev_id(MPL_gpu_get_dev_id_from_attr(&origin_attr));
 #endif
+    FTR_MARK();
 
     if (target_rank == MPIDIU_win_comm_rank(win, winattr)) {
         base = win->base;
@@ -293,15 +302,21 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_POSIX_do_get(void *origin_addr,
         /* try to use cached local mmap for fast_memcpy */
         MPI_Aint copy_sz = MPL_MIN(origin_data_sz, target_data_sz);
         void *get_origin = origin_addr;
+        FTR_MARK();
         MPIDI_POSIX_rma_fast_mmap(&get_origin, &origin_attr, &target_addr, &target_attr, copy_sz);
+        FTR_MARK();
         if (winattr & MPIDI_WINATTR_MR_PREFERRED) {
             MPIR_gpu_req yreq;
             mpi_errno = MPIR_Ilocalcopy_gpu(target_addr, target_count,
                                             target_datatype, 0, &target_attr, get_origin,
                                             origin_count, origin_datatype, 0, &origin_attr,
                                             engine_type, 1, &yreq);
+            FTR_MARK();
             if (yreq.type != MPIR_NULL_REQUEST)
                 MPIDI_POSIX_rma_outstanding_req_enqueu(yreq, &win->dev.shm.posix);
+            FTR_MARK();
+            if (MPIDIG_ftr_on)
+                MPIDIG_ftr_shm_end(ftr_t, ftr_nt);
         } else {
             mpi_errno = MPIR_Localcopy_gpu(target_addr, target_count,
                                            target_datatype, 0, &target_attr, get_origin,
@@ -326,6 +341,7 @@ MPL_STATIC_INLINE_PREFIX int MPIDI_POSIX_do_get(void *origin_addr,
                                    origin_addr, origin_count, origin_datatype);
     }
 
+#undef FTR_MARK
   fn_exit:
     MPIR_FUNC_EXIT;
     return mpi_errno;

@@ -99,6 +99,10 @@ double MPIDIG_ftr_get_begin(void);
 void MPIDIG_ftr_get_end(double t0);
 void MPIDIG_ftr_get_end2(double t0, MPI_Aint bytes);
 double MPIDIG_ftr_time(void);
+/* SHM get segments: 0 origin attr, 1 target attr/addr, 2 fast mmap, 3 copy issue, 4 enqueue */
+#define FTR_SHM_NSEG 5
+void MPIDIG_ftr_shm_begin(void);
+void MPIDIG_ftr_shm_end(const double *t, int nt);
 void MPIDIG_ftr_free(MPIR_Win * win);
 int MPIDIG_mpi_win_create(void *base, MPI_Aint length, int disp_unit, MPIR_Info * info,
                           MPIR_Comm * comm_ptr, MPIR_Win ** win_ptr);
