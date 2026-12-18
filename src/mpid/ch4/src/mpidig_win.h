@@ -87,6 +87,9 @@ int MPIDIG_mpi_win_free(MPIR_Win ** win_ptr);
 /* TEST-ONLY fence timing trace, env MPIR_FENCE_TRACE=<file prefix>, mpidig_win.c */
 enum { MPIDIG_FTR_ENTER, MPIDIG_FTR_BARRIER_IN, MPIDIG_FTR_BARRIER_OUT };
 void MPIDIG_ftr_fence(MPIR_Win * win, int stage);
+extern int MPIDIG_ftr_on;
+double MPIDIG_ftr_get_begin(void);
+void MPIDIG_ftr_get_end(double t0);
 void MPIDIG_ftr_free(MPIR_Win * win);
 int MPIDIG_mpi_win_create(void *base, MPI_Aint length, int disp_unit, MPIR_Info * info,
                           MPIR_Comm * comm_ptr, MPIR_Win ** win_ptr);

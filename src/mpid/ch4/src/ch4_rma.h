@@ -453,8 +453,11 @@ MPL_STATIC_INLINE_PREFIX int MPID_Get(void *origin_addr,
     int mpi_errno = MPI_SUCCESS;
     MPIR_FUNC_ENTER;
 
+    double ftr_t0 = MPIDIG_ftr_on ? MPIDIG_ftr_get_begin() : 0;    /* TEST-ONLY */
     mpi_errno = MPIDI_get(origin_addr, origin_count, origin_datatype,
                           target_rank, target_disp, target_count, target_datatype, win);
+    if (MPIDIG_ftr_on)
+        MPIDIG_ftr_get_end(ftr_t0);
     MPIR_ERR_CHECK(mpi_errno);
   fn_exit:
     MPIR_FUNC_EXIT;

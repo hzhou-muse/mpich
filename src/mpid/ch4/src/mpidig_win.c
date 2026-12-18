@@ -944,11 +944,16 @@ int MPIDIG_mpi_win_get_info(MPIR_Win * win, MPIR_Info ** info_p_p)
  * drain start, first/last barrier entry, first/last barrier exit, with ranks). */
 #include <time.h>
 #define FTR_MAX 8192
+#define FTR_NV 8         /* t_enter t_bin t_bout n_get t_get_sum t_get_max t_first_get t_last_get */
+int MPIDIG_ftr_on;
+static struct {
+    double n, sum, max, first, last;    /* gets since the last fence exit */
+} ftr_g;
 static struct {
     int init, on, nf;
     MPIR_Win *win;
     char prefix[512];
-    double (*t)[3];
+    double (*t)[FTR_NV];
     double *off0, *off1, *ts0, *ts1;    /* rank 0: per-rank offset and rank-0 time of each sync */
 } ftr;
 
@@ -990,6 +995,24 @@ static void ftr_sync(MPIR_Comm * comm, double *off, double *ts)
     }
 }
 
+double MPIDIG_ftr_get_begin(void)
+{
+    double t = ftr_now();
+    if (ftr_g.n == 0)
+        ftr_g.first = t;
+    return t;
+}
+
+void MPIDIG_ftr_get_end(double t0)
+{
+    double t = ftr_now(), d = t - t0;
+    ftr_g.n++;
+    ftr_g.sum += d;
+    if (d > ftr_g.max)
+        ftr_g.max = d;
+    ftr_g.last = t;
+}
+
 void MPIDIG_ftr_fence(MPIR_Win * win, int stage)
 {
     if (!ftr.init) {
@@ -1005,14 +1028,27 @@ void MPIDIG_ftr_fence(MPIR_Win * win, int stage)
             ftr.ts1 = ftr.off0 + 3 * n;
             ftr.win = win;
             ftr.on = 1;
+            MPIDIG_ftr_on = 1;
             ftr_sync(win->comm_ptr, ftr.off0, ftr.ts0);
         }
     }
     if (!ftr.on || win != ftr.win || ftr.nf >= FTR_MAX)
         return;
-    ftr.t[ftr.nf][stage] = ftr_now();
-    if (stage == MPIDIG_FTR_BARRIER_OUT)
+    double now = ftr_now();
+    ftr.t[ftr.nf][stage] = now;
+    if (stage == MPIDIG_FTR_ENTER) {
+        /* gets issued since the last fence exit (times as absolute local clock, converted later) */
+        double *x = ftr.t[ftr.nf];
+        x[3] = ftr_g.n;
+        x[4] = ftr_g.sum;
+        x[5] = ftr_g.max;
+        x[6] = ftr_g.n ? ftr_g.first : now;
+        x[7] = ftr_g.n ? ftr_g.last : now;
+    }
+    if (stage == MPIDIG_FTR_BARRIER_OUT) {
         ftr.nf++;
+        memset(&ftr_g, 0, sizeof(ftr_g));
+    }
 }
 
 void MPIDIG_ftr_free(MPIR_Win * win)
@@ -1020,41 +1056,47 @@ void MPIDIG_ftr_free(MPIR_Win * win)
     if (!ftr.on || win != ftr.win)
         return;
     ftr.on = 0;
+    MPIDIG_ftr_on = 0;
     MPIR_Comm *comm = win->comm_ptr;
     int n = comm->local_size, me = comm->rank, nf = ftr.nf;
     ftr_sync(comm, ftr.off1, ftr.ts1);
     double *all = NULL;
     if (me == 0)
-        all = malloc((size_t) n * nf * 3 * sizeof(double));
-    MPIR_Gather_impl(ftr.t, nf * 3 * sizeof(double), MPIR_BYTE_INTERNAL, all,
-                     nf * 3 * sizeof(double), MPIR_BYTE_INTERNAL, 0, comm);
+        all = malloc((size_t) n * nf * FTR_NV * sizeof(double));
+    MPIR_Gather_impl(ftr.t, nf * FTR_NV * sizeof(double), MPIR_BYTE_INTERNAL, all,
+                     nf * FTR_NV * sizeof(double), MPIR_BYTE_INTERNAL, 0, comm);
     if (me != 0)
         return;
     /* local time of rank r -> rank-0 time, offset interpolated between the two syncs */
     for (int r = 0; r < n; r++) {
         double slope = ftr.ts1[r] > ftr.ts0[r] ?
             (ftr.off1[r] - ftr.off0[r]) / (ftr.ts1[r] - ftr.ts0[r]) : 0;
-        for (int i = 0; i < nf * 3; i++) {
-            double t = all[(size_t) r * nf * 3 + i];
+        for (int i = 0; i < nf * FTR_NV; i++) {
+            int slot = i % FTR_NV;
+            if (slot >= 3 && slot <= 5)
+                continue;       /* counts and durations */
+            double t = all[(size_t) r * nf * FTR_NV + i];
             double t0 = t - ftr.off0[r];
-            all[(size_t) r * nf * 3 + i] = t - (ftr.off0[r] + slope * (t0 - ftr.ts0[r]));
+            all[(size_t) r * nf * FTR_NV + i] = t - (ftr.off0[r] + slope * (t0 - ftr.ts0[r]));
         }
     }
     /* time 0: last barrier exit of the first fence */
     double z = -1e30;
     for (int r = 0; r < n; r++)
-        if (all[(size_t) r * nf * 3 + 2] > z)
-            z = all[(size_t) r * nf * 3 + 2];
+        if (all[(size_t) r * nf * FTR_NV + 2] > z)
+            z = all[(size_t) r * nf * FTR_NV + 2];
     char fn[600];
     snprintf(fn, sizeof(fn), "%s.raw", ftr.prefix);
     FILE *f = fopen(fn, "w");
     if (f) {
-        fprintf(f, "# rank fence t_enter t_barrier_in t_barrier_out (s, rank 0 clock)\n");
+        fprintf(f, "# rank fence t_enter t_barrier_in t_barrier_out n_get t_get_sum t_get_max "
+                "t_first_get t_last_get (s; t_* absolute on rank 0 clock, sum/max durations)\n");
         for (int r = 0; r < n; r++)
             for (int k = 0; k < nf; k++) {
-                double *x = all + ((size_t) r * nf + k) * 3;
-                fprintf(f, "%d %d %.6f %.6f %.6f\n", r, k, (x[0] - z) * 1e-6, (x[1] - z) * 1e-6,
-                        (x[2] - z) * 1e-6);
+                double *x = all + ((size_t) r * nf + k) * FTR_NV;
+                fprintf(f, "%d %d %.6f %.6f %.6f %.0f %.6f %.6f %.6f %.6f\n", r, k,
+                        (x[0] - z) * 1e-6, (x[1] - z) * 1e-6, (x[2] - z) * 1e-6, x[3], x[4] * 1e-6,
+                        x[5] * 1e-6, (x[6] - z) * 1e-6, (x[7] - z) * 1e-6);
             }
         fclose(f);
     }
@@ -1080,7 +1122,7 @@ void MPIDIG_ftr_free(MPIR_Win * win)
                 mn[s] = 1e30;
                 mx[s] = -1e30;
                 for (int r = 0; r < n; r++) {
-                    double t = all[((size_t) r * nf + k) * 3 + s];
+                    double t = all[((size_t) r * nf + k) * FTR_NV + s];
                     if (t < mn[s]) {
                         mn[s] = t;
                         rmn[s] = r;
